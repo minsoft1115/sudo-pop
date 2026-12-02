@@ -1,4 +1,7 @@
-//! Real CLI rejection tests. No authentication or privileged command is executed.
+//! CLI routing tests. No authentication or privileged command is executed.
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 
 fn wrapper() -> Command {
@@ -53,4 +56,55 @@ fn help_describes_default_and_explicit_escape_route() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("run0 only"));
     assert!(text.contains("/usr/bin/sudo"));
+}
+
+fn compat_launcher() -> Command {
+    let mut cmd = wrapper();
+    cmd.arg0("sudo-pop-compat")
+        .env("SUDO_POP_MODE", "run0")
+        .env("SUDO_POP_RUN0", "1");
+    cmd
+}
+
+#[test]
+fn compat_launcher_passes_policy_and_original_arguments_to_descendants() {
+    let report = r#"printf '%s\0' "$SUDO_POP_MODE" "$SUDO_POP_RUN0" "$@"; exit 37"#;
+    let output = compat_launcher()
+        .env("PATH", "/bin")
+        .args([
+            "sh",
+            "-c",
+            r#"exec sh -c "$@""#,
+            "workflow",
+            report,
+            "child",
+        ])
+        .args(["a b", "", "-n", "*"])
+        .arg(OsStr::from_bytes(b"x\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(37));
+    assert_eq!(
+        output.stdout,
+        b"compat\x000\x00a b\x00\x00-n\x00*\x00x\xff\x00"
+    );
+}
+
+#[test]
+fn compat_launcher_reports_startup_errors_and_preserves_signals() {
+    for (args, expected) in [
+        (&[][..], 2),
+        (&[""][..], 2),
+        (&["--help"][..], 0),
+        (&["missing"][..], 127),
+        (&["/"][..], 126),
+    ] {
+        let status = compat_launcher().args(args).output().unwrap().status;
+        assert_eq!(status.code(), Some(expected), "{args:?}");
+    }
+    let status = compat_launcher()
+        .args(["/bin/sh", "-c", "kill -TERM $$"])
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
 }

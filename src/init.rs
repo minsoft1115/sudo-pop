@@ -177,10 +177,10 @@ fn install_all(layout: &Layout) -> io::Result<()> {
     // the seat would fail to register and then be restarted forever.
     if let Some(other) = other_agent() {
         println!(
-            "\n{} already holds this session's polkit seat.",
+            "\n{} currently handles run0 authentication prompts in this session.",
             other.describe()
         );
-        println!("The unit is installed but not enabled. To switch:");
+        println!("To see the command you ran with sudo in the sudo-pop window, switch agents:");
         println!("  {}", other.hint());
         println!("  sudo-pop --init");
         return Ok(());
@@ -200,7 +200,6 @@ fn install_all(layout: &Layout) -> io::Result<()> {
     if unit_active() {
         systemctl(&["restart", UNIT_NAME]);
     }
-    println!("\nDone. Privileged prompts in this session now come from sudo-pop.");
     println!("Open a new shell, or: source ~/.bashrc");
     Ok(())
 }
@@ -299,9 +298,9 @@ pub enum Seat {
 impl Seat {
     fn describe(&self) -> String {
         match self {
-            Self::Omarchy => "omarchy.polkit (the Omarchy shell's own agent)".into(),
-            Self::Process(name) => format!("a running {name}"),
-            Self::Unit(name) => format!("the {name} unit"),
+            Self::Omarchy => "Omarchy (omarchy.polkit)".into(),
+            Self::Process(name) => format!("The running {name} process"),
+            Self::Unit(name) => format!("The {name} unit"),
         }
     }
 

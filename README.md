@@ -25,9 +25,17 @@ The installed terminal PATH wrapper uses **run0 only by default**. Unsupported
 sudo options and leading environment assignments fail explicitly; missing run0
 never falls back to sudo. Agents and child scripts inherit that PATH.
 Use `/usr/bin/sudo` explicitly for sudo semantics, or select the legacy router with
-`SUDO_POP_MODE=compat`. This default changes compatibility with scripts using
-`sudo -v`, including the installed Omarchy update path. See
-[execution policy and compatibility](docs/request-display-and-run0.md).
+`SUDO_POP_MODE=compat`. For a workflow that relies on sudo's authentication
+timestamp, use the installed companion command:
+
+```bash
+sudo-pop-compat omarchy setup security fingerprint
+sudo-pop-compat omarchy update
+```
+
+The workflow starts as your user. Its wrapped sudo calls use system sudo,
+including non-interactive checks. When sudo needs a password, the wrapper can
+supply the sudo-pop window. [Execution policy and compatibility](docs/request-display-and-run0.md).
 
 The window shows the requesting process's command line as reference information.
 Request details provide the full collected command, escaped argument boundaries,

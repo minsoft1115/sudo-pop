@@ -25,8 +25,15 @@ sudo 전용 옵션·선행 환경변수 할당은 거절하며, run0 시작 실�
 터미널에서 시작한 CLI 에이전트와 스크립트도 PATH 를 상속한다.
 실제 sudo 가 필요하면 `/usr/bin/sudo` 를 명시적으로 호출하거나,
 `SUDO_POP_MODE=compat` 으로 기존 혼합 라우팅을 선택한다.
-`sudo -v` 를 사용하는 스크립트와 현재 Omarchy 업데이트 경로에 호환성 영향이 있다.
-자세한 선택 방법은 [요청 표시와 실행 정책](docs/request-display-and-run0.md)을 참고한다.
+sudo 인증 기록을 사용하는 지문 등록과 업데이트는 다음과 같이 실행한다.
+
+```bash
+sudo-pop-compat omarchy setup security fingerprint
+sudo-pop-compat omarchy update
+```
+
+작업은 현재 사용자로 시작한다. 하위 스크립트가 래퍼를 통해 부른 sudo는 시스템 sudo를
+사용하고, 비밀번호가 필요하면 sudo-pop 창을 이용할 수 있다. [요청 표시와 실행 정책](docs/request-display-and-run0.md)
 
 창의 명령은 요청 프로세스의 명령행을 참고용으로 표시한다. 상세 보기에서 전체 수집 명령,
 구분된 인자, polkit 작업과 설명을 확인한다. 실제 실행이나 스크립트 내용을 보증하지 않는다.

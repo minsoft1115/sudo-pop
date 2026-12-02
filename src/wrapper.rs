@@ -158,6 +158,32 @@ fn start_run0(program: &OsStr, args: &[OsString]) -> std::io::Error {
     Command::new(program).arg("--").args(args).exec()
 }
 
+/// Start the workflow as the caller. Its nested sudo invocations read this policy.
+pub fn launch_compat_workflow(args: &[OsString]) -> ! {
+    const USAGE: &str = "Usage: sudo-pop-compat COMMAND [ARG ...]";
+    if args == [OsStr::new("--help")] {
+        println!(
+            "{USAGE}\nRun a command as the current user with system sudo for nested sudo calls."
+        );
+        std::process::exit(0);
+    }
+    let Some((program, arguments)) = args.split_first().filter(|(p, _)| !p.is_empty()) else {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    };
+    let error = Command::new(program)
+        .args(arguments)
+        .env("SUDO_POP_MODE", "compat")
+        .env("SUDO_POP_RUN0", "0")
+        .exec();
+    eprintln!("sudo-pop-compat: cannot execute {program:?}: {error}");
+    std::process::exit(if error.kind() == std::io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    });
+}
+
 pub fn run(args: &[OsString]) -> ! {
     let chosen = mode(std::env::var_os("SUDO_POP_MODE").as_deref());
     let error = match chosen {

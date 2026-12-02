@@ -506,7 +506,7 @@ pgrep -x polkit-kde-authentication-agent-1 >/dev/null 2>&1 \
   || ok "pgrep -x 로는 못 잡는다 (옛 방식의 구멍)"
 
 "$BIN" --init >"$WORK/init-proc.log" 2>&1
-grep -q "already holds this session's polkit seat" "$WORK/init-proc.log" \
+grep -q "currently handles run0 authentication prompts" "$WORK/init-proc.log" \
   && ok "프로세스로 도는 다른 에이전트를 잡는다" \
   || bad "감지하지 못했다" "$(tail -3 "$WORK/init-proc.log")"
 grep -q "polkit-kde-auth" "$WORK/init-proc.log" \
@@ -524,12 +524,12 @@ systemd-run --user --unit=scenario-polkit-agent.service --quiet sleep 120 2>/dev
 sleep 1
 if systemctl --user is-active --quiet scenario-polkit-agent.service; then
   "$BIN" --init >"$WORK/init-unit.log" 2>&1
-  grep -q "already holds this session's polkit seat" "$WORK/init-unit.log" \
+  grep -q "currently handles run0 authentication prompts" "$WORK/init-unit.log" \
     && ok "활성 user 유닛으로만 있는 에이전트를 잡는다 (3순위)" \
     || bad "유닛 감지가 안 된다" "$(tail -3 "$WORK/init-unit.log")"
   grep -q "systemctl --user disable --now scenario-polkit-agent.service" "$WORK/init-unit.log" \
     && ok "유닛일 때는 끄는 명령을 정확히 알려 준다" \
-    || bad "안내가 유닛에 맞지 않다" "$(grep -A2 'To switch' "$WORK/init-unit.log")"
+    || bad "안내가 유닛에 맞지 않다" "$(grep -A2 'switch agents' "$WORK/init-unit.log")"
   systemctl --user stop scenario-polkit-agent.service 2>/dev/null
 else
   bad "가짜 유닛을 띄우지 못해 3순위를 건너뜀"
@@ -538,7 +538,7 @@ sleep 1
 
 # 아무도 없으면 이제 켜져야 한다 — 감지가 과하게 걸리지 않는지 보는 반대편.
 "$BIN" --init >"$WORK/init-clear.log" 2>&1
-grep -q "already holds this session's polkit seat" "$WORK/init-clear.log" \
+grep -q "currently handles run0 authentication prompts" "$WORK/init-clear.log" \
   && bad "아무도 없는데 자리가 찼다고 한다" "$(tail -3 "$WORK/init-clear.log")" \
   || ok "자리가 비면 평소대로 enable 한다"
 systemctl --user stop sudo-pop-agent.service 2>/dev/null

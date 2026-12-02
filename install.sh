@@ -102,6 +102,14 @@ remove_by_hand() {
   fi
 }
 
+remove_compat_link() {
+  local link="$1/sudo-pop-compat"
+  if [ "$(readlink -- "$link")" = sudo-pop ]; then
+    rm -- "$link"
+    say "removed $link"
+  fi
+}
+
 do_uninstall() {
   local bin="" uninit_ok=0
 
@@ -121,10 +129,14 @@ do_uninstall() {
       warn "--uninit failed — removing its files directly instead"
     fi
     rm -f "$bin" && say "removed $bin"
+    if [ "$bin" != "$PREFIX/sudo-pop" ]; then
+      remove_compat_link "$(dirname -- "$bin")"
+    fi
   else
     warn "no sudo-pop binary in $PREFIX or on PATH — removing its files directly"
     systemctl --user disable --now sudo-pop-agent.service 2>/dev/null || true
   fi
+  remove_compat_link "$PREFIX"
 
   [ "$uninit_ok" -eq 1 ] || remove_by_hand
 
@@ -154,6 +166,11 @@ DONE
 if [ "$UNINSTALL" -eq 1 ]; then
   do_uninstall
   exit 0
+fi
+
+compat_link="$PREFIX/sudo-pop-compat"
+if { [ -e "$compat_link" ] || [ -L "$compat_link" ]; } && [ "$(readlink -- "$compat_link")" != sudo-pop ]; then
+  die "$compat_link already exists and is not the sudo-pop launcher"
 fi
 
 # --- build tools -------------------------------------------------------------
@@ -229,6 +246,10 @@ staged="$PREFIX/.sudo-pop.new.$$"
 install -Dm755 "$binary" "$staged" || die "cannot write to $PREFIX"
 mv -f "$staged" "$PREFIX/sudo-pop" || { rm -f "$staged"; die "cannot install into $PREFIX"; }
 say "installed $PREFIX/sudo-pop"
+if [ "$(readlink -- "$compat_link")" != sudo-pop ]; then
+  ln -sT -- sudo-pop "$compat_link" || die "cannot install $compat_link"
+fi
+say "installed $compat_link"
 
 case ":$PATH:" in
   *":$PREFIX:"*) ;;
@@ -252,9 +273,9 @@ cat <<DONE
 
 ${B}Done.${N} Open a new shell, or: source ~/.bashrc
 
-  sudo pacman -Syu     uses run0/polkit with sudo-pop's authentication window
+  sudo pacman -Syu     uses run0 with the session's active polkit agent
   child scripts       inherit the same sudo wrapper through PATH
-  run0 ...            uses polkit and sudo-pop's fingerprint/password window
+  sudo-pop-compat omarchy update    uses system sudo throughout the update's wrapped sudo calls
   /usr/bin/sudo ...    always the real sudo, bypassing the PATH wrapper
 
 To remove it:

@@ -1,9 +1,10 @@
 //! sudo-pop — the password prompt for polkit, on Omarchy.
 //!
-//! One binary, four modes, chosen by how it was invoked:
+//! One binary with entry points chosen by how it was invoked:
 //!
 //! ```text
 //! basename(argv[0]) == "askpass"   askpass mode (sudo calls us through a symlink)
+//! basename(argv[0]) == "sudo-pop-compat"   start a workflow using system sudo
 //! --agent                          the agent: register with polkit, hand requests on
 //! --agent-prompt                   the child that draws one window for the agent
 //! --init / --uninit                install mode
@@ -183,6 +184,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if paths::basename(&argv0) == std::ffi::OsStr::new(ASKPASS_ARGV0) {
         // sudo passes the prompt it would have printed as the only argument.
         askpass::run(args.into_iter().next());
+    }
+    if paths::basename(&argv0) == "sudo-pop-compat" {
+        wrapper::launch_compat_workflow(&args);
     }
 
     match args.first().and_then(|a| a.to_str()) {

@@ -59,21 +59,25 @@
 - 이 선택은 호출자의 편의 정책이다. 악성 프로세스의 `/usr/bin/sudo` 직접 실행을 차단하거나,
   시스템 sudo의 setuid를 제거하는 보안 경계가 아니다.
 
-## Omarchy 업데이트 영향
+## Omarchy 지문 등록과 업데이트
 
-이 머신의 `/usr/share/omarchy/bin/omarchy-update-stay-awake`는 터미널에서
-`sudo -v`를 호출한다. 기본 전용 모드는 이를 거절하므로 업데이트 경로가 실패할 수 있다.
-`-v`에 가짜 성공을 반환하거나 `OMARCHY_UPDATE_LOGGED`로 자동 예외를 만들지 않는다.
-
-기존 sudo 정책으로 업데이트 전체를 실행해야 할 때의 명시적인 예:
+Omarchy 4.5.0-3의 지문 등록은 `sudo -n true`로 인증 기록을 확인하고 필요하면
+`sudo -v`로 인증한다. 업데이트는 `sudo true`로 시작해 백그라운드에서
+`sudo -n true`로 인증 기록을 갱신한다. 작업 전체에서 같은 sudo 정책을 쓰려면:
 
 ```bash
-SUDO_POP_MODE=compat SUDO_POP_RUN0=0 omarchy update
+sudo-pop-compat omarchy setup security fingerprint
+sudo-pop-compat omarchy update
 ```
 
-이는 의도적으로 실제 sudo를 사용하는 선택이다. run0 전용으로 업데이트 전 과정의
-호환성을 보장하는 명령은 아니다. 실제 업데이트는 검증 과정에서 실행하지 않았다.
-기존 바이너리는 이 문서의 `SUDO_POP_MODE`를 인식하지 않으므로 새 버전을 설치해야 한다.
+`sudo-pop-compat COMMAND [ARG ...]`는 `SUDO_POP_MODE=compat SUDO_POP_RUN0=0 COMMAND [ARG ...]`와
+같이 현재 사용자와 터미널에서 작업을 시작한다. PATH로 찾은 sudo-pop 래퍼는 시스템 sudo를
+실행한다. `-n` 요청은 비대화형으로 처리하고, 지문 인증은 sudo의 PAM이 처리한다.
+비밀번호 입력이 필요하면 기존 askpass 경로를 사용할 수 있다.
+
+작업이 PATH에서 시스템 sudo를 직접 찾거나 절대 경로로 호출하면 해당 프로그램의 인증 방식을
+따른다. 예를 들어 업데이트의 절전 방지 단계는 조건에 따라 `/usr/bin/sudo` 또는
+`/usr/bin/pkexec`를 직접 실행한다.
 
 ## 검증
 
