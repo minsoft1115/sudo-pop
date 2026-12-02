@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use futures_lite::StreamExt;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::wire::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 use zbus::{Connection, Proxy, connection};
 
 use sudo_pop::{HANDLED, agent, askpass, init, paths, prompt, wrapper};
@@ -59,7 +59,7 @@ async fn get_string(
     let proxy = Proxy::new(conn, service, path, "org.freedesktop.DBus.Properties")
         .await
         .ok()?;
-    let value: OwnedValue = proxy.call("Get", &(iface, name)).await.ok()?;
+    let value: OwnedVariant = proxy.call("Get", &(iface, name)).await.ok()?;
     String::try_from(value).ok()
 }
 
@@ -109,7 +109,7 @@ async fn session_id(conn: &Connection) -> Option<(String, &'static str)> {
         .await
         .ok()?;
         if let Ok(value) = props
-            .call::<_, _, OwnedValue>("Get", &("org.freedesktop.login1.User", "Display"))
+            .call::<_, _, OwnedVariant>("Get", &("org.freedesktop.login1.User", "Display"))
             .await
             && let Ok((id, _)) = <(String, OwnedObjectPath)>::try_from(value)
             && !id.is_empty()
@@ -121,9 +121,9 @@ async fn session_id(conn: &Connection) -> Option<(String, &'static str)> {
 }
 
 /// The subject we register for: this logind session.
-fn subject(session: &str) -> (&'static str, HashMap<&'static str, Value<'_>>) {
-    let mut details: HashMap<&str, Value> = HashMap::new();
-    details.insert("session-id", Value::from(session));
+fn subject(session: &str) -> (&'static str, HashMap<&'static str, Variant<'_>>) {
+    let mut details: HashMap<&str, Variant> = HashMap::new();
+    details.insert("session-id", Variant::from(session));
     ("unix-session", details)
 }
 
@@ -237,8 +237,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("session id  : {session}  (found by {how})");
     }
 
-    let conn = connection::Builder::system()?
-        .serve_at(AGENT_PATH, Agent::new(owner.to_string(), once))?
+    let conn = connection::Builder::system()
+        .serve_at(AGENT_PATH, Agent::new(owner.to_string(), once))
         .build()
         .await?;
     if tracing() {
@@ -279,51 +279,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let next = async_io::Timer::after(std::time::Duration::from_millis(200));
-        futures_lite::future::or(
-            async {
-                if let Some(signal) = owner_changes.next().await
-                    && let Ok(args) = signal.args()
-                    && args.name() == POLKIT_SERVICE
-                    && let Some(new_owner) = args.new_owner().as_ref()
-                {
-                    // Subscribing early means a signal can arrive for the
-                    // owner we already have. Re-registering on that one would
-                    // draw an "already exists" error out of polkitd for no
-                    // reason, so only a name we do not hold counts.
-                    let known = conn
-                        .object_server()
-                        .interface::<_, Agent>(AGENT_PATH)
-                        .await
-                        .ok();
-                    let changed = match &known {
-                        Some(iface) => iface
-                            .get()
-                            .await
-                            .polkitd
-                            .lock()
-                            .is_ok_and(|held| *held != new_owner.to_string()),
-                        None => false,
-                    };
-                    if changed {
-                        if tracing() {
-                            println!("polkitd came back as {new_owner}; registering again");
-                        }
-                        if let Some(iface) = &known
-                            && let Ok(mut polkitd) = iface.get().await.polkitd.lock()
-                        {
-                            *polkitd = new_owner.to_string();
-                        }
-                        if let Err(e) = register(&conn, &session).await {
-                            eprintln!("sudo-pop: could not register again: {e}");
-                        }
-                    }
-                }
-            },
-            async {
-                next.await;
-            },
-        )
+        let signal = futures_lite::future::or(owner_changes.next(), async {
+            next.await;
+            None
+        })
         .await;
+        if let Some(signal) = signal
+            && let Ok(args) = signal.args()
+            && args.name() == POLKIT_SERVICE
+            && let Ok(iface) = conn.object_server().interface::<_, Agent>(AGENT_PATH).await
+        {
+            let previous = args.old_owner().as_ref().map(|name| name.as_str());
+            let owner = args.new_owner().as_ref().map(|name| name.as_str());
+            let changed = iface.get().await.update_polkitd(previous, owner);
+            if changed && let Some(new_owner) = owner {
+                if tracing() {
+                    println!("polkitd came back as {new_owner}; registering again");
+                }
+                if let Err(e) = register(&conn, &session).await {
+                    eprintln!("sudo-pop: could not register again: {e}");
+                }
+            }
+        }
     }
 
     // Give the seat back rather than leaving polkitd to notice we left.

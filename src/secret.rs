@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::unix::io::RawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
 
 use zeroize::Zeroize;
@@ -182,31 +182,19 @@ impl Drop for Secret {
 /// Constructing this is what makes stdout safe: the original descriptor is
 /// duplicated out of the way and fd 1 is pointed at /dev/null.
 pub struct PasswordChannel {
-    fd: RawFd,
+    fd: OwnedFd,
 }
 
 impl PasswordChannel {
     /// Move the real stdout aside and blank fd 1.
     pub fn take() -> io::Result<Self> {
-        // SAFETY: plain descriptor manipulation, single-threaded at this point.
-        let saved = unsafe { libc::dup(libc::STDOUT_FILENO) };
-        if saved < 0 {
+        // try_clone_to_owned uses F_DUPFD_CLOEXEC on Linux. Processes started
+        // later (for example fc-match) must not inherit sudo's answer channel.
+        let saved = io::stdout().as_fd().try_clone_to_owned()?;
+        let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+        // SAFETY: devnull is open and askpass is still single-threaded.
+        if unsafe { libc::dup2(devnull.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
             return Err(io::Error::last_os_error());
-        }
-
-        let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
-        if devnull < 0 {
-            let e = io::Error::last_os_error();
-            unsafe { libc::close(saved) };
-            return Err(e);
-        }
-
-        let rc = unsafe { libc::dup2(devnull, libc::STDOUT_FILENO) };
-        unsafe { libc::close(devnull) };
-        if rc < 0 {
-            let e = io::Error::last_os_error();
-            unsafe { libc::close(saved) };
-            return Err(e);
         }
 
         Ok(PasswordChannel { fd: saved })
@@ -219,8 +207,8 @@ impl PasswordChannel {
     /// zeroizes. `println!` is avoided for the same reason — its buffer would
     /// keep a copy too.
     pub fn send(&self, secret: &Secret) -> io::Result<()> {
-        write_all(self.fd, secret.0.as_bytes())?;
-        write_all(self.fd, b"\n")
+        write_all(self.fd.as_raw_fd(), secret.0.as_bytes())?;
+        write_all(self.fd.as_raw_fd(), b"\n")
     }
 }
 
@@ -244,6 +232,42 @@ fn write_all(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn askpass_output_is_private_to_the_helper() {
+        const CHILD: &str = "SUDO_POP_TEST_ASKPASS_CHANNEL";
+        if std::env::var_os(CHILD).is_some() {
+            let channel = PasswordChannel::take().unwrap();
+            let fd = channel.fd.as_raw_fd();
+            // SAFETY: the owned file descriptor is live for the whole check.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+            assert_eq!(
+                std::fs::read_link("/proc/self/fd/1").unwrap(),
+                std::path::Path::new("/dev/null")
+            );
+            let mut answer = Secret::new();
+            answer.insert(0, "fixture", MAX_CHARS);
+            channel.send(&answer).unwrap();
+            return;
+        }
+        // take() redirects stdout, so exercise it in a dedicated process.
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "secret::tests::askpass_output_is_private_to_the_helper",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stdout.ends_with(b"fixture\n"));
+    }
 
     #[test]
     fn unicode_deletion_wipes_the_vacated_bytes_without_moving_the_buffer() {

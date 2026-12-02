@@ -31,6 +31,7 @@ pub const APP_ID: &str = "sudo-askpass";
 const WINDOW_HEIGHT: f32 = 200.0;
 // The fixed 18pt command row is 4pt taller than the previous text-only label.
 const HEADLINE_EXTRA_HEIGHT: f32 = 4.0;
+const PROMPT_EXTRA_HEIGHT: f32 = 28.0;
 const DETAILS_EXTRA_HEIGHT: f32 = 200.0; // Scroll area, separator and authentication spacing.
 
 /// Fingerprint wait has no field. Shorter than the password layout, but tall
@@ -141,8 +142,8 @@ enum Phase {
         /// Our own 30s backstop, fresh with every prompt. `None` only while
         /// nothing has been asked yet, which is the fingerprint case.
         backstop: Option<Instant>,
-        /// An answer is with the helper; the field is inert until it comes back.
-        waiting: bool,
+        /// The field accepts input only while PAM is waiting for this answer.
+        prompt_id: Option<u64>,
         focus_set: bool,
         notice: Option<(String, bool)>,
         prompt: String,
@@ -155,6 +156,10 @@ enum Phase {
         /// errors (helper gone, locked) are never muted.
         pam_muted: bool,
     },
+}
+
+fn show_prompt_text(text: &str, echo: bool) -> bool {
+    !text.is_empty() && (echo || text != "Password:")
 }
 
 /// Give up a little after the caller does.
@@ -181,6 +186,7 @@ pub enum ToUi {
     /// Wait for the previous helper without offering fingerprint/password input.
     CleanupWait(bool),
     Prompt {
+        id: u64,
         text: String,
         echo: bool,
     },
@@ -201,8 +207,18 @@ pub enum ToUi {
 
 /// What the window tells the helper thread.
 pub enum FromUi {
-    Answer(Secret),
+    Answer { prompt_id: u64, secret: Secret },
     Cancel,
+}
+
+pub(crate) fn receive_answer(from_ui: &Receiver<FromUi>, id: u64) -> Option<Secret> {
+    loop {
+        match from_ui.recv().ok()? {
+            FromUi::Answer { prompt_id, secret } if prompt_id == id => return Some(secret),
+            FromUi::Answer { mut secret, .. } => secret.wipe(),
+            FromUi::Cancel => return None,
+        }
+    }
 }
 
 /// What the request is about, shown above the field.
@@ -350,11 +366,11 @@ impl Window {
                 feedback_at: None,
             }
         } else {
-            // A password window is armed from the moment it opens: a helper
-            // that never gets round to asking must not leave it up forever.
+            // Start the timeout immediately. The field stays disabled until
+            // the helper asks a question.
             Phase::Password {
                 backstop: Some(Instant::now() + TIMEOUT),
-                waiting: false,
+                prompt_id: None,
                 focus_set: false,
                 notice: None,
                 prompt: "Password:".into(),
@@ -378,10 +394,10 @@ impl Window {
         }
     }
 
-    fn enter_password(&mut self, ctx: &egui::Context, text: String, echo: bool) {
+    fn enter_password(&mut self, ctx: &egui::Context, id: u64, text: String, echo: bool) {
         self.phase = Phase::Password {
             backstop: Some(Instant::now() + TIMEOUT),
-            waiting: false,
+            prompt_id: Some(id),
             focus_set: false,
             notice: None,
             prompt: text,
@@ -401,21 +417,27 @@ impl Window {
                 Ok(ToUi::CleanupWait(waiting)) => {
                     self.cleanup_wait = waiting;
                     if waiting {
+                        if let Phase::Password { prompt_id, .. } = &mut self.phase {
+                            *prompt_id = None;
+                        }
                         self.password.wipe();
                         self.secure_input.clear();
                     }
                 }
-                Ok(ToUi::Prompt { text, echo }) => {
+                Ok(ToUi::Prompt { id, text, echo }) => {
+                    self.password.wipe();
+                    self.secure_input.clear();
+                    let text = crate::invocation::metadata(text.trim());
                     self.cover(ctx, &text);
                     match &mut self.phase {
-                        Phase::Fingerprint { .. } => self.enter_password(ctx, text, echo),
+                        Phase::Fingerprint { .. } => self.enter_password(ctx, id, text, echo),
                         Phase::Locked { .. } => {}
                         // The notice stays: a re-prompt follows `Wrong
                         // password` within milliseconds, and clearing it here
                         // would wipe the line before a frame draws it. It
                         // goes when the next answer is submitted.
                         Phase::Password {
-                            waiting,
+                            prompt_id,
                             focus_set,
                             prompt,
                             echo: echo_slot,
@@ -423,13 +445,9 @@ impl Window {
                             pam_muted,
                             ..
                         } => {
-                            if *echo_slot != echo {
-                                self.password.wipe();
-                                self.secure_input.clear();
-                            }
                             *prompt = text;
                             *echo_slot = echo;
-                            *waiting = false;
+                            *prompt_id = Some(id);
                             *focus_set = false;
                             // A new question deserves a fresh deadline, and
                             // PAM is past the sensor: its words count again.
@@ -484,27 +502,21 @@ impl Window {
                         }
                         Phase::Locked { .. } => {}
                         Phase::Password {
-                            waiting,
-                            focus_set,
-                            notice,
-                            pam_muted,
-                            ..
+                            notice, pam_muted, ..
                         } => {
                             // Every error of ours is shown: a helper that went
-                            // away, a locked account, a rejected password. Only
-                            // the rejected password frees the field, and on a
-                            // fingerprint stack it also mutes PAM until the
-                            // fresh helper gets past the sensor and asks.
+                            // away, a locked account, a rejected password.
+                            // Mute fingerprint retry messages until PAM asks
+                            // its next question.
                             *notice = Some((text, true));
                             if wrong {
-                                *waiting = false;
-                                *focus_set = false;
                                 *pam_muted = from_fingerprint;
                             }
                         }
                     }
                     if wrong {
                         self.password.wipe();
+                        self.secure_input.clear();
                     }
                 }
                 Ok(ToUi::Attempts(attempts)) => {
@@ -554,17 +566,17 @@ impl Window {
     }
 
     fn submit(&mut self) {
-        if self.cleanup_wait || !matches!(self.phase, Phase::Password { waiting: false, .. }) {
-            return;
-        }
-        let password = std::mem::take(&mut self.password);
-        let _ = self.from_ui.send(FromUi::Answer(password));
-        self.password = Secret::new();
-        if let Phase::Password {
-            waiting, notice, ..
-        } = &mut self.phase
+        if !self.cleanup_wait
+            && let Phase::Password {
+                prompt_id, notice, ..
+            } = &mut self.phase
+            && let Some(id) = prompt_id.take()
         {
-            *waiting = true;
+            let secret = std::mem::take(&mut self.password);
+            let _ = self.from_ui.send(FromUi::Answer {
+                prompt_id: id,
+                secret,
+            });
             *notice = None;
         }
     }
@@ -647,21 +659,25 @@ impl Window {
     fn draw_password_phase(&mut self, ui: &mut egui::Ui) -> bool {
         let (waiting, echo, prompt, notice) = match &self.phase {
             Phase::Password {
-                waiting,
+                prompt_id,
                 echo,
                 prompt,
                 notice,
                 ..
-            } => (*waiting, *echo, prompt.clone(), notice.clone()),
+            } => (prompt_id.is_none(), *echo, prompt.clone(), notice.clone()),
             Phase::Fingerprint { .. } | Phase::Locked { .. } => return false,
         };
 
-        if echo && !prompt.is_empty() {
-            ui.label(
-                egui::RichText::new(&prompt)
-                    .size(11.5)
-                    .color(ui.visuals().text_color()),
-            );
+        if show_prompt_text(&prompt, echo) {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&prompt)
+                        .size(11.5)
+                        .color(ui.visuals().text_color()),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&prompt);
             ui.add_space(8.0);
         }
 
@@ -692,10 +708,8 @@ impl Window {
                         .desired_width(FIELD_ROW_WIDTH - LOCK_WIDTH - LOCK_GAP),
                 );
                 drop(buffer);
-                if let Phase::Password {
-                    focus_set, waiting, ..
-                } = &mut self.phase
-                    && !*waiting
+                if let Phase::Password { focus_set, .. } = &mut self.phase
+                    && !waiting
                     && !*focus_set
                 {
                     field.request_focus();
@@ -809,8 +823,15 @@ impl Window {
     }
 
     fn desired_height(&self) -> f32 {
+        let prompt_height = match &self.phase {
+            Phase::Password { prompt, echo, .. } if show_prompt_text(prompt, *echo) => {
+                PROMPT_EXTRA_HEIGHT
+            }
+            _ => 0.0,
+        };
         window_height(matches!(self.phase, Phase::Fingerprint { .. }))
             + HEADLINE_EXTRA_HEIGHT
+            + prompt_height
             + if self.details_open {
                 DETAILS_EXTRA_HEIGHT
             } else {
@@ -1008,7 +1029,7 @@ impl eframe::App for Window {
         let accept = !self.cleanup_wait
             && raw.focused
             && matches!(self.phase,
-            Phase::Password { waiting: false, focus_set, .. } if field_focused || !focus_set);
+            Phase::Password { prompt_id: Some(_), focus_set, .. } if field_focused || !focus_set);
         self.secure_input.protect(raw, accept);
     }
 
@@ -1085,6 +1106,7 @@ mod tests {
         };
         let mut window = Window::new(subject, font::Chain::new(), to_ui, from_ui, MIN_WIDTH);
         let ctx = egui::Context::default();
+        window.enter_password(&ctx, 1, "Password:".into(), false);
         window
             .password
             .buffer_mut()
@@ -1100,7 +1122,14 @@ mod tests {
             "waiting cannot submit even an empty password"
         );
         tx.send(ToUi::CleanupWait(false)).unwrap();
+        assert!(window.drain(&ctx));
+        window.submit();
+        assert!(
+            rx.try_recv().is_err(),
+            "cleanup completion cannot reopen the old prompt"
+        );
         tx.send(ToUi::Prompt {
+            id: 2,
             text: "Password:".into(),
             echo: false,
         })
@@ -1109,7 +1138,10 @@ mod tests {
         assert!(!window.cleanup_wait);
         window.password.buffer_mut().push_str("now allowed");
         window.submit();
-        assert!(matches!(rx.try_recv(), Ok(FromUi::Answer(_))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(FromUi::Answer { prompt_id: 2, .. })
+        ));
     }
 
     #[test]
@@ -1221,6 +1253,7 @@ mod tests {
             );
         }
         tx.send(ToUi::Prompt {
+            id: 2,
             text: "Password:".into(),
             echo: false,
         })
@@ -1334,6 +1367,20 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
+        input_frame(
+            &mut window,
+            &ctx,
+            vec![egui::Event::Text("before any PAM prompt".into()), enter()],
+            true,
+        );
+        assert!(window.password.is_empty());
+        assert!(rx.try_recv().is_err());
+        tx.send(ToUi::Prompt {
+            id: 1,
+            text: "Password:".into(),
+            echo: false,
+        })
+        .unwrap();
         input_frame(&mut window, &ctx, vec![], true);
         input_frame(
             &mut window,
@@ -1357,9 +1404,14 @@ mod tests {
             vec![egui::Event::Paste("  한🔐  ".into()), enter()],
             true,
         );
-        let FromUi::Answer(answer) = rx.try_recv().expect("Enter must submit") else {
+        let FromUi::Answer {
+            prompt_id,
+            secret: answer,
+        } = rx.try_recv().expect("Enter must submit")
+        else {
             panic!()
         };
+        assert_eq!(prompt_id, 1);
         assert_eq!(answer.as_bytes(), "  한🔐  ".as_bytes());
         assert!(window.password.is_empty());
         input_frame(
@@ -1370,7 +1422,19 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
         assert!(window.password.is_empty());
+        tx.send(ToUi::Error(crate::attempts::WRONG_PASSWORD.into()))
+            .unwrap();
+        input_frame(&mut window, &ctx, vec![], true);
+        input_frame(
+            &mut window,
+            &ctx,
+            vec![egui::Event::Text("before the retry prompt".into()), enter()],
+            true,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(window.password.is_empty());
         tx.send(ToUi::Prompt {
+            id: 2,
             text: "Password:".into(),
             echo: false,
         })
@@ -1382,51 +1446,60 @@ mod tests {
             vec![egui::Event::Text("retry".into()), enter()],
             true,
         );
-        let FromUi::Answer(answer) = rx.try_recv().expect("retry must submit") else {
+        let FromUi::Answer {
+            prompt_id,
+            secret: answer,
+        } = rx.try_recv().expect("retry must submit")
+        else {
             panic!()
         };
+        assert_eq!(prompt_id, 2);
         assert_eq!(answer.as_bytes(), b"retry");
     }
 
     #[test]
-    fn changing_to_an_echoed_prompt_discards_hidden_input_before_rendering() {
+    fn changing_prompts_discards_hidden_input_before_rendering() {
         use eframe::App;
-        let (tx, to_ui) = std::sync::mpsc::channel();
-        let (from_ui, _rx) = std::sync::mpsc::channel();
-        let subject = Subject {
-            command: None,
-            action: None,
-            message: "test".into(),
-            purpose: None,
-            user: None,
-            attempts: None,
-            deadline: None,
-            fingerprint_wait: false,
-        };
-        let mut window = Window::new(subject, font::Chain::new(), to_ui, from_ui, MIN_WIDTH);
-        window.password.buffer_mut().push_str("hidden password");
-        let ctx = egui::Context::default();
-        let mut raw = egui::RawInput {
-            events: vec![egui::Event::Text("pending password".into())],
-            focused: true,
-            ..Default::default()
-        };
-        window.raw_input_hook(&ctx, &mut raw);
-        tx.send(ToUi::Prompt {
-            text: "Username:".into(),
-            echo: true,
-        })
-        .unwrap();
-        assert!(window.drain(&ctx));
-        assert!(window.password.is_empty());
-        let egui::Event::Text(token) = &raw.events[0] else {
-            panic!()
-        };
-        let mut buffer = window.secure_input.buffer(&mut window.password, true);
-        assert_eq!(
-            egui::TextBuffer::insert_text(&mut buffer, token, egui::text::CharIndex(0)),
-            0
-        );
+        for echo in [false, true] {
+            let (tx, to_ui) = std::sync::mpsc::channel();
+            let (from_ui, _rx) = std::sync::mpsc::channel();
+            let subject = Subject {
+                command: None,
+                action: None,
+                message: "test".into(),
+                purpose: None,
+                user: None,
+                attempts: None,
+                deadline: None,
+                fingerprint_wait: false,
+            };
+            let mut window = Window::new(subject, font::Chain::new(), to_ui, from_ui, MIN_WIDTH);
+            window.password.buffer_mut().push_str("hidden password");
+            let ctx = egui::Context::default();
+            window.enter_password(&ctx, 1, "Password:".into(), false);
+            let mut raw = egui::RawInput {
+                events: vec![egui::Event::Text("pending password".into())],
+                focused: true,
+                ..Default::default()
+            };
+            window.raw_input_hook(&ctx, &mut raw);
+            tx.send(ToUi::Prompt {
+                id: 2,
+                text: "Follow-up:".into(),
+                echo,
+            })
+            .unwrap();
+            assert!(window.drain(&ctx));
+            assert!(window.password.is_empty());
+            let egui::Event::Text(token) = &raw.events[0] else {
+                panic!()
+            };
+            let mut buffer = window.secure_input.buffer(&mut window.password, echo);
+            assert_eq!(
+                egui::TextBuffer::insert_text(&mut buffer, token, egui::text::CharIndex(0)),
+                0
+            );
+        }
     }
 
     #[test]
@@ -1584,7 +1657,7 @@ mod tests {
             .unwrap();
         assert!(command_format.font_id.size > label_format.font_id.size);
         assert_ne!(command_format.color, label_format.color);
-        window.enter_password(&ctx, "Password:".into(), false);
+        window.enter_password(&ctx, 1, "Password:".into(), false);
         assert!(window.details_open);
         assert_eq!(
             window.desired_height(),
@@ -1718,9 +1791,14 @@ mod tests {
         };
         let mut window = Window::new(subject, font::Chain::new(), to_ui, from_ui, MIN_WIDTH);
         let ctx = egui::Context::default();
-        for fingerprint in [true, false] {
-            if !fingerprint {
-                window.enter_password(&ctx, "Password:".into(), false);
+        for question in [
+            None,
+            Some(("Password:", false)),
+            Some(("Verification code:", false)),
+            Some(("Account:", true)),
+        ] {
+            if let Some((text, echo)) = question {
+                window.enter_password(&ctx, 1, text.into(), echo);
             }
             for open in [false, true] {
                 window.details_open = open;
@@ -1741,8 +1819,17 @@ mod tests {
                 out.textures_delta.clear();
                 assert!(
                     bounds.bottom() <= height + 1.0,
-                    "fingerprint={fingerprint}, open={open}: {bounds:?}, height={height}"
+                    "question={question:?}, open={open}: {bounds:?}, height={height}"
                 );
+                if let Some((text, echo)) = question {
+                    assert_eq!(
+                        out.shapes.iter().any(|shape| matches!(
+                            &shape.shape,
+                            egui::Shape::Text(label) if label.galley.job.text == text
+                        )),
+                        show_prompt_text(text, echo)
+                    );
+                }
             }
         }
     }

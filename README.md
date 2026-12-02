@@ -79,8 +79,10 @@ password can reach memory:
   is disabled, and deleted bytes are wiped in the protected buffer
 - the window is **excluded from screen sharing** and recording
 - the password appears in **no log, no command line, and no environment variable**
-- only **polkit** may ask the window to draw; anything else on the bus is refused
-  before a window appears
+- the polkit agent checks the sender of both prompt and cancellation requests
+
+In sudo compatibility mode, askpass sends the answer through a pipe supplied by
+its caller. Use this mode with a trusted sudo installation and a trusted session.
 
 Memory protection starts at the app's raw-input hook. OS, IME, clipboard and backend
 copies made earlier are outside that boundary; RAM locking does not protect a

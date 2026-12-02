@@ -5,6 +5,12 @@
 //! about the terminal the command will run in, and neither do we; that
 //! separation is the whole point.
 //!
+//! The invoking program is trusted to supply the response pipe. The basename
+//! selects a protocol, and sudo does not give the helper proof of who reads
+//! that pipe. In the normal setuid flow sudo drops the child's privileges before
+//! exec, so Linux ptrace access checks can deny access to the parent's
+//! executable and open descriptors.
+//!
 //! This is one turn of the same conversation the agent has many of, so it uses
 //! the same window. Only the destination differs: here the answer goes to the
 //! descriptor sudo is reading rather than to the polkit helper.
@@ -65,12 +71,14 @@ pub fn run(prompt: Option<OsString>) -> ! {
             let _ = to_ui_tx.send(ToUi::Done);
             return false;
         }
+        const PROMPT_ID: u64 = 1;
         let _ = to_ui_tx.send(ToUi::Prompt {
+            id: PROMPT_ID,
             text: prompt,
             echo: false,
         });
-        let written = match from_ui_rx.recv() {
-            Ok(FromUi::Answer(mut secret)) => {
+        let written = match gui::receive_answer(&from_ui_rx, PROMPT_ID) {
+            Some(mut secret) => {
                 if let Some(reason) = attempts::budget(attempts::SUDO_SERVICE)
                     .as_ref()
                     .and_then(attempts::Budget::refusal)
@@ -85,7 +93,7 @@ pub fn run(prompt: Option<OsString>) -> ! {
                 secret.wipe();
                 sent
             }
-            _ => false,
+            None => false,
         };
         let _ = to_ui_tx.send(ToUi::Done);
         written

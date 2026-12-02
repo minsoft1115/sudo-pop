@@ -89,6 +89,17 @@ remove_by_hand() {
       say "removed $f"
     fi
   done
+  for f in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    if [ -f "$f" ] && grep -Fxq '# sudo-pop-xdg:begin' "$f"; then
+      if awk '/^# sudo-pop-xdg:begin$/ { begins++; open_block=1 }
+              /^# sudo-pop-xdg:end$/ && open_block { ends++; open_block=0 }
+              END { exit !(begins == 1 && ends == 1 && !open_block) }' "$f"; then
+        sed -i --follow-symlinks '/^# sudo-pop-xdg:begin$/,/^# sudo-pop-xdg:end$/d' "$f"
+      else
+        warn "incomplete sudo-pop XDG loader in $f — remove it by hand"
+      fi
+    fi
+  done
   systemctl --user daemon-reload 2>/dev/null || true
 
   if [ -f "$hypr" ] && grep -q -- '-- sudo-pop:begin' "$hypr"; then

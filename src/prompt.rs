@@ -61,9 +61,8 @@ pub fn terminated() -> bool {
 struct WindowConversation {
     to_ui: Sender<ToUi>,
     from_ui: Receiver<FromUi>,
-    /// Typed while PAM was still in `pam_fprintd` after a wrong password.
-    /// `cancelled` must not wipe it — the next `ask` is that password.
-    pending: std::sync::Mutex<Option<Secret>>,
+    /// Increases across all helper retries within this window.
+    prompt_id: u64,
     get_budget: fn() -> Option<attempts::Budget>,
 }
 
@@ -76,52 +75,31 @@ impl Conversation for WindowConversation {
             .as_ref()
             .and_then(attempts::Budget::refusal)
         {
-            if let Some(mut secret) = self.pending.lock().ok()?.take() {
-                secret.wipe();
-            }
             self.locked(&reason);
             return None;
         }
+        self.prompt_id = self.prompt_id.checked_add(1)?;
         self.to_ui
             .send(ToUi::Prompt {
+                id: self.prompt_id,
                 text: prompt.to_owned(),
                 echo,
             })
             .ok()?;
-        if let Some(mut secret) = self.pending.lock().ok().and_then(|mut g| g.take()) {
-            // The stash was typed into a password field, so it answers a
-            // password prompt and nothing else. An echoed prompt (a username,
-            // a one-time code) may be logged by the module that asked; a
-            // password must never travel that way.
-            if !echo {
-                return Some(secret);
-            }
-            secret.wipe();
-        }
-        let mut answer = match self.from_ui.recv() {
-            Ok(FromUi::Answer(secret)) => Some(secret),
-            _ => None,
-        };
+        let mut answer = gui::receive_answer(&self.from_ui, self.prompt_id)?;
         // The account may also have locked while the user was typing.
         if let Some(reason) = (self.get_budget)()
             .as_ref()
             .and_then(attempts::Budget::refusal)
         {
-            if let Some(ref mut secret) = answer {
-                secret.wipe();
-            }
+            answer.wipe();
             self.locked(&reason);
             return None;
         }
-        answer
+        Some(answer)
     }
 
     fn cleanup_wait(&mut self, waiting: bool) {
-        if waiting && let Ok(mut pending) = self.pending.lock() {
-            // An answer entered before the waiting notice appeared must not
-            // silently survive after the UI clears its password field.
-            pending.take();
-        }
         let _ = self.to_ui.send(ToUi::CleanupWait(waiting));
     }
 
@@ -150,17 +128,13 @@ impl Conversation for WindowConversation {
         if terminated() {
             return true;
         }
-        match self.from_ui.try_recv() {
-            Ok(FromUi::Cancel) | Err(TryRecvError::Disconnected) => true,
-            Ok(FromUi::Answer(secret)) => {
-                if let Ok(mut g) = self.pending.lock()
-                    && let Some(mut old) = g.replace(secret)
-                {
-                    old.wipe();
-                }
-                false
+        loop {
+            match self.from_ui.try_recv() {
+                Ok(FromUi::Cancel) | Err(TryRecvError::Disconnected) => return true,
+                // There is no outstanding question while the helper polls.
+                Ok(FromUi::Answer { mut secret, .. }) => secret.wipe(),
+                Err(TryRecvError::Empty) => return false,
             }
-            Err(TryRecvError::Empty) => false,
         }
     }
 }
@@ -304,7 +278,7 @@ pub fn run() -> ! {
         let mut conv = WindowConversation {
             to_ui: to_ui_tx.clone(),
             from_ui: from_ui_rx,
-            pending: std::sync::Mutex::new(None),
+            prompt_id: 0,
             get_budget: || attempts::budget(attempts::POLKIT_SERVICE),
         };
         let last = begin_authentication(&mut conv, fingerprint_wait, locked, |conv| {
@@ -375,23 +349,38 @@ mod tests {
         })
     }
 
-    #[test]
-    fn cleanup_wait_discards_a_password_queued_before_the_notice() {
-        let (to_ui, rx) = channel();
-        let (_tx, from_ui) = channel();
+    fn answer(prompt_id: u64, text: &str) -> FromUi {
         let mut secret = Secret::new();
-        secret.buffer_mut().push_str("must be discarded");
+        secret.buffer_mut().push_str(text);
+        FromUi::Answer { prompt_id, secret }
+    }
+
+    #[test]
+    fn cleanup_wait_does_not_reuse_queued_answers() {
+        let (to_ui, rx) = channel();
+        let (tx, from_ui) = channel();
         let mut conv = WindowConversation {
             to_ui,
             from_ui,
-            pending: std::sync::Mutex::new(Some(secret)),
+            prompt_id: 1,
             get_budget: || None,
         };
+        tx.send(answer(1, "queued before cleanup")).unwrap();
         conv.cleanup_wait(true);
-        assert!(conv.pending.lock().unwrap().is_none());
-        assert!(matches!(rx.try_recv(), Ok(ToUi::CleanupWait(true))));
+        assert!(matches!(rx.recv(), Ok(ToUi::CleanupWait(true))));
+        assert!(!conv.cancelled());
+        tx.send(answer(1, "queued during cleanup")).unwrap();
         conv.cleanup_wait(false);
-        assert!(matches!(rx.try_recv(), Ok(ToUi::CleanupWait(false))));
+        assert!(matches!(rx.recv(), Ok(ToUi::CleanupWait(false))));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || conv.ask("Password:", false));
+            let Ok(ToUi::Prompt { id, .. }) = rx.recv() else {
+                panic!("expected the next prompt");
+            };
+            assert_eq!(id, 2);
+            tx.send(answer(id, "fresh")).unwrap();
+            assert_eq!(worker.join().unwrap().unwrap().as_bytes(), b"fresh");
+        });
     }
 
     #[test]
@@ -401,7 +390,7 @@ mod tests {
         let mut conv = WindowConversation {
             to_ui,
             from_ui,
-            pending: std::sync::Mutex::new(None),
+            prompt_id: 0,
             get_budget: locked_budget,
         };
         let outcome = begin_authentication(
@@ -435,20 +424,17 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_fallback_never_sends_a_stashed_password_when_locked() {
+    fn fingerprint_fallback_refuses_to_prompt_when_locked() {
         for echo in [false, true] {
             let (to_ui, rx) = channel();
             let (_tx, from_ui) = channel();
-            let mut secret = Secret::new();
-            secret.buffer_mut().push_str("must not reach PAM");
             let mut conv = WindowConversation {
                 to_ui,
                 from_ui,
-                pending: std::sync::Mutex::new(Some(secret)),
+                prompt_id: 0,
                 get_budget: locked_budget,
             };
             assert!(conv.ask("Password:", echo).is_none());
-            assert!(conv.pending.lock().unwrap().is_none());
             assert!(
                 matches!(rx.try_recv(), Ok(ToUi::Locked(t)) if t == "account locked, 60s to go")
             );
@@ -460,13 +446,10 @@ mod tests {
     fn a_lock_cleared_during_fingerprint_wait_allows_password_fallback() {
         let (to_ui, rx) = channel();
         let (tx, from_ui) = channel();
-        let mut secret = Secret::new();
-        secret.buffer_mut().push_str("password");
-        tx.send(FromUi::Answer(secret)).unwrap();
         let mut conv = WindowConversation {
             to_ui,
             from_ui,
-            pending: std::sync::Mutex::new(None),
+            prompt_id: 0,
             get_budget: || {
                 Some(attempts::Budget {
                     remaining: 10,
@@ -474,20 +457,27 @@ mod tests {
                 })
             },
         };
-        let outcome = begin_authentication(
-            &mut conv,
-            true,
-            locked_budget().unwrap().refusal(),
-            |conv| {
-                assert_eq!(
-                    conv.ask("Password:", false).unwrap().as_bytes(),
-                    b"password"
-                );
-                Outcome::Success
-            },
-        );
-        assert_eq!(outcome, Outcome::Success);
-        assert!(matches!(rx.try_recv(), Ok(ToUi::Prompt { .. })));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                begin_authentication(
+                    &mut conv,
+                    true,
+                    locked_budget().unwrap().refusal(),
+                    |conv| {
+                        assert_eq!(
+                            conv.ask("Password:", false).unwrap().as_bytes(),
+                            b"password"
+                        );
+                        Outcome::Success
+                    },
+                )
+            });
+            let Ok(ToUi::Prompt { id, .. }) = rx.recv() else {
+                panic!("expected a password prompt");
+            };
+            tx.send(answer(id, "password")).unwrap();
+            assert_eq!(worker.join().unwrap(), Outcome::Success);
+        });
     }
 
     #[test]
@@ -497,13 +487,10 @@ mod tests {
         READS.store(0, Ordering::Relaxed);
         let (to_ui, rx) = channel();
         let (tx, from_ui) = channel();
-        let mut secret = Secret::new();
-        secret.buffer_mut().push_str("do not send");
-        tx.send(FromUi::Answer(secret)).unwrap();
         let mut conv = WindowConversation {
             to_ui,
             from_ui,
-            pending: std::sync::Mutex::new(None),
+            prompt_id: 0,
             get_budget: || {
                 if READS.fetch_add(1, Ordering::Relaxed) == 0 {
                     Some(attempts::Budget {
@@ -515,9 +502,15 @@ mod tests {
                 }
             },
         };
-        assert!(conv.ask("Password:", false).is_none());
-        assert!(matches!(rx.try_recv(), Ok(ToUi::Prompt { .. })));
-        assert!(matches!(rx.try_recv(), Ok(ToUi::Locked(_))));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || conv.ask("Password:", false));
+            let Ok(ToUi::Prompt { id, .. }) = rx.recv() else {
+                panic!("expected a password prompt");
+            };
+            tx.send(answer(id, "do not send")).unwrap();
+            assert!(worker.join().unwrap().is_none());
+            assert!(matches!(rx.try_recv(), Ok(ToUi::Locked(_))));
+        });
     }
 
     #[test]
@@ -553,7 +546,7 @@ mod tests {
         let mut conv = WindowConversation {
             to_ui,
             from_ui,
-            pending: std::sync::Mutex::new(None),
+            prompt_id: 0,
             get_budget: || None,
         };
         conv.pam_error("Failed to match fingerprint");
@@ -569,7 +562,7 @@ mod tests {
         let conv = WindowConversation {
             to_ui,
             from_ui,
-            pending: std::sync::Mutex::new(None),
+            prompt_id: 0,
             get_budget: || None,
         };
         assert!(!conv.cancelled(), "nothing has happened yet");
@@ -714,50 +707,40 @@ mod tests {
     }
 
     #[test]
-    fn a_password_typed_during_a_fingerprint_retry_is_kept() {
-        let (to_ui_tx, to_ui_rx) = channel();
-        let (from_ui_tx, from_ui_rx) = channel();
-        let mut conv = WindowConversation {
-            to_ui: to_ui_tx,
-            from_ui: from_ui_rx,
-            pending: std::sync::Mutex::new(None),
-            get_budget: || None,
-        };
-        let mut secret = Secret::new();
-        secret.buffer_mut().push_str("hunter2");
-        from_ui_tx.send(FromUi::Answer(secret)).unwrap();
-        assert!(!conv.cancelled(), "a typed password is not a cancel");
-        let got = conv.ask("Password:", false).expect("stashed answer");
-        assert_eq!(got.as_bytes(), b"hunter2");
-        drop(to_ui_rx);
-    }
-
-    #[test]
-    fn a_stashed_password_never_answers_an_echoed_prompt() {
-        let (to_ui_tx, to_ui_rx) = channel();
-        let (from_ui_tx, from_ui_rx) = channel();
-        let mut conv = WindowConversation {
-            to_ui: to_ui_tx,
-            from_ui: from_ui_rx,
-            pending: std::sync::Mutex::new(None),
-            get_budget: || None,
-        };
-        let mut secret = Secret::new();
-        secret.buffer_mut().push_str("hunter2");
-        from_ui_tx.send(FromUi::Answer(secret)).unwrap();
-        assert!(!conv.cancelled());
-        // The window closes before anything else is typed, so `ask` for an
-        // echoed prompt gets neither the stash nor a fresh answer.
-        drop(from_ui_tx);
-        assert!(
-            conv.ask("Username:", true).is_none(),
-            "a password typed for a hidden field must not be handed to an echoed prompt"
-        );
-        assert!(
-            conv.pending.lock().unwrap().is_none(),
-            "and it is wiped, not kept for later"
-        );
-        drop(to_ui_rx);
+    fn each_question_requires_its_own_answer() {
+        for echo in [false, true] {
+            let (to_ui, rx) = channel();
+            let (tx, from_ui) = channel();
+            let mut conv = WindowConversation {
+                to_ui,
+                from_ui,
+                prompt_id: 0,
+                get_budget: || None,
+            };
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    assert_eq!(conv.ask("Password:", false).unwrap().as_bytes(), b"first");
+                    assert_eq!(conv.ask("Follow-up:", echo).unwrap().as_bytes(), b"second");
+                });
+                let Ok(ToUi::Prompt { id: first, .. }) = rx.recv() else {
+                    panic!("expected the first prompt");
+                };
+                tx.send(answer(first, "first")).unwrap();
+                tx.send(answer(first, "stale")).unwrap();
+                let Ok(ToUi::Prompt {
+                    id: second,
+                    echo: shown,
+                    ..
+                }) = rx.recv()
+                else {
+                    panic!("expected the second prompt");
+                };
+                assert_ne!(first, second);
+                assert_eq!(shown, echo);
+                tx.send(answer(second, "second")).unwrap();
+                worker.join().unwrap();
+            });
+        }
     }
 
     #[test]

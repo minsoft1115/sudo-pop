@@ -32,7 +32,7 @@ use std::sync::atomic::AtomicBool;
 pub static HANDLED: AtomicBool = AtomicBool::new(false);
 
 /// An identity polkit will accept, as it comes off the wire.
-pub type Identity = (String, HashMap<String, zbus::zvariant::OwnedValue>);
+pub type Identity = (String, HashMap<String, zbus::wire::OwnedVariant>);
 
 /// Wall clock, for lining our log up against what the caller saw.
 pub fn stamp() -> String {
@@ -101,13 +101,13 @@ pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::{OwnedValue, Value};
+    use zbus::wire::{OwnedVariant, Variant};
 
-    fn uid_attr(n: u32) -> HashMap<String, OwnedValue> {
+    fn uid_attr(n: u32) -> HashMap<String, OwnedVariant> {
         let mut m = HashMap::new();
         m.insert(
             "uid".to_owned(),
-            OwnedValue::try_from(Value::U32(n)).unwrap(),
+            OwnedVariant::try_from(Variant::U32(n)).unwrap(),
         );
         m
     }

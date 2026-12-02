@@ -46,6 +46,9 @@ fn wrapper_body(exe: &Path) -> io::Result<String> {
 /// Shared with the other tools in this config, so --uninit leaves it alone.
 const BASH_LOADER_BEGIN: &str = "# minsoft1115-bash:begin";
 const BASH_LOADER_END: &str = "# minsoft1115-bash:end";
+// Only used when the shared loader's default directory differs from the install location.
+const CUSTOM_LOADER_BEGIN: &str = "# sudo-pop-xdg:begin";
+const CUSTOM_LOADER_END: &str = "# sudo-pop-xdg:end";
 const BASH_LOADER_BODY: &str = r#"for __minsoft1115_rc in "$HOME/.config/minsoft1115/bash"/*.sh; do
   [ -r "$__minsoft1115_rc" ] && . "$__minsoft1115_rc"
 done
@@ -55,8 +58,23 @@ unset __minsoft1115_rc"#;
 /// the seat, plus our own.
 const NOT_AN_AGENT: [&str; 3] = ["polkitd", "polkit-agent-helper", "sudo-pop"];
 
-fn unit_body(exe: &Path) -> String {
-    format!(
+fn unit_body(exe: &Path) -> io::Result<String> {
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| io::Error::other("binary path is not UTF-8"))?;
+    // systemd validates the executable path after unquoting it.
+    if exe
+        .bytes()
+        .any(|b| b.is_ascii_control() || b"\\\"'*?[".contains(&b))
+    {
+        return Err(io::Error::other(
+            "binary path contains characters unsupported by systemd ExecStart",
+        ));
+    }
+    // Double specifiers here. The ExecStart colon disables dollar expansion.
+    let quoted = exe.replace('%', "%%");
+
+    Ok(format!(
         "[Unit]\n\
          Description=sudo-pop polkit authentication agent\n\
          Documentation=https://github.com/minsoft1115/sudo-pop\n\
@@ -65,14 +83,13 @@ fn unit_body(exe: &Path) -> String {
          \n\
          [Service]\n\
          Type=exec\n\
-         ExecStart={} --agent\n\
+         ExecStart=\":{quoted}\" --agent\n\
          Restart=on-failure\n\
          RestartSec=2\n\
          \n\
          [Install]\n\
-         WantedBy=graphical-session.target\n",
-        exe.display()
-    )
+         WantedBy=graphical-session.target\n"
+    ))
 }
 
 struct Layout {
@@ -140,6 +157,7 @@ pub fn run(uninstall: bool) -> ! {
 
 fn install_all(layout: &Layout) -> io::Result<()> {
     let exe = std::env::current_exe()?;
+    let body = unit_body(&exe)?;
     install_shell(layout, &exe)?;
     install_loader(layout)?;
 
@@ -164,18 +182,21 @@ fn install_all(layout: &Layout) -> io::Result<()> {
     if let Some(parent) = unit.parent() {
         fs::create_dir_all(parent)?;
     }
-    let body = unit_body(&exe);
     if fs::read_to_string(&unit).ok().as_deref() == Some(body.as_str()) {
         println!("unit already current: {}", unit.display());
     } else {
         fs::write(&unit, &body)?;
         println!("wrote {}", unit.display());
     }
-    systemctl(&["daemon-reload"]);
+    systemctl(&["daemon-reload"])?;
 
+    start_agent(other_agent())
+}
+
+fn start_agent(other: Option<Seat>) -> io::Result<()> {
     // polkit allows one agent per session. Starting ours while another holds
     // the seat would fail to register and then be restarted forever.
-    if let Some(other) = other_agent() {
+    if let Some(other) = other {
         println!(
             "\n{} currently handles run0 authentication prompts in this session.",
             other.describe()
@@ -186,20 +207,21 @@ fn install_all(layout: &Layout) -> io::Result<()> {
         return Ok(());
     }
 
-    if !target_active("graphical-session.target") {
+    if !unit_is_active("graphical-session.target") {
         println!(
             "note: graphical-session.target is not active here, so the agent may not\n  \
              start automatically at login. It is enabled either way."
         );
     }
 
-    if systemctl(&["enable", "--now", UNIT_NAME]) {
-        println!("enabled and started {UNIT_NAME}");
+    // enable --now leaves an already-running agent on the old binary. Check
+    // before starting so an agent we just started does not restart.
+    let was_active = unit_is_active(UNIT_NAME);
+    systemctl(&["enable", "--now", UNIT_NAME])?;
+    if was_active {
+        systemctl(&["restart", UNIT_NAME])?;
     }
-    // enable --now leaves an already-running agent on the old binary.
-    if unit_active() {
-        systemctl(&["restart", UNIT_NAME]);
-    }
+    println!("enabled and started {UNIT_NAME}");
     println!("Open a new shell, or: source ~/.bashrc");
     Ok(())
 }
@@ -213,6 +235,9 @@ fn install_shell(layout: &Layout, exe: &Path) -> io::Result<()> {
 }
 
 fn uninstall_shell(layout: &Layout) -> io::Result<()> {
+    for rc in layout.rc_files() {
+        remove_block(&rc, CUSTOM_LOADER_BEGIN, CUSTOM_LOADER_END)?;
+    }
     for path in [layout.shell_snippet(), layout.sudo_wrapper()] {
         match fs::remove_file(&path) {
             Ok(()) => println!("removed {}", path.display()),
@@ -233,7 +258,15 @@ fn install_loader(layout: &Layout) -> io::Result<()> {
         if !rc.exists() {
             continue;
         }
-        if add_block(&rc, BASH_LOADER_BEGIN, BASH_LOADER_END, BASH_LOADER_BODY)? {
+        let changed = if layout.config == layout.home.join(".config") {
+            remove_block(&rc, CUSTOM_LOADER_BEGIN, CUSTOM_LOADER_END)?;
+            add_block(&rc, BASH_LOADER_BEGIN, BASH_LOADER_END, BASH_LOADER_BODY)?
+        } else {
+            // Other projects own the shared loader too. Source only our installed
+            // snippet from the custom directory, even if XDG_CONFIG_HOME changes.
+            install_custom_loader(&rc, &layout.shell_snippet())?
+        };
+        if changed {
             println!("added the snippet loader to {}", rc.display());
         } else {
             println!("snippet loader already present in {}", rc.display());
@@ -247,24 +280,40 @@ fn install_loader(layout: &Layout) -> io::Result<()> {
     Ok(())
 }
 
-fn unit_active() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", UNIT_NAME])
-        .status()
-        .is_ok_and(|s| s.success())
+fn install_custom_loader(rc: &Path, snippet: &Path) -> io::Result<bool> {
+    let path = snippet
+        .to_str()
+        .ok_or_else(|| io::Error::other("shell snippet path is not UTF-8"))?;
+    let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+    let body = format!("[ ! -r {quoted} ] || . {quoted}");
+    let existing = fs::read_to_string(rc)?;
+    let expected = format!("{CUSTOM_LOADER_BEGIN}\n{body}\n{CUSTOM_LOADER_END}");
+    if existing.contains(&expected) {
+        return Ok(false);
+    }
+    let clean = strip_block(&existing, CUSTOM_LOADER_BEGIN, CUSTOM_LOADER_END)?;
+    let updated = insert_block(
+        clean.as_deref().unwrap_or(&existing),
+        CUSTOM_LOADER_BEGIN,
+        CUSTOM_LOADER_END,
+        &body,
+    )
+    .ok_or_else(|| io::Error::other("duplicate sudo-pop shell loader marker"))?;
+    fs::write(rc, updated)?;
+    Ok(true)
 }
 
 fn uninstall_all(layout: &Layout) -> io::Result<()> {
     uninstall_shell(layout)?;
 
-    systemctl(&["disable", "--now", UNIT_NAME]);
+    systemctl_best_effort(&["disable", "--now", UNIT_NAME]);
     let unit = layout.unit();
     match fs::remove_file(&unit) {
         Ok(()) => println!("removed {}", unit.display()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    systemctl(&["daemon-reload"]);
+    systemctl_best_effort(&["daemon-reload"]);
 
     let snippet = layout.hypr_snippet();
     match fs::remove_file(&snippet) {
@@ -427,31 +476,35 @@ fn polkit_enabled_in(json: &str) -> bool {
     scope.contains("\"enabled\": true") || scope.contains("\"enabled\":true")
 }
 
-fn target_active(target: &str) -> bool {
+fn unit_is_active(unit: &str) -> bool {
     Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", target])
+        .args(["--user", "is-active", "--quiet", unit])
         .status()
         .is_ok_and(|s| s.success())
 }
 
-fn systemctl(args: &[&str]) -> bool {
-    let mut full = vec!["--user"];
-    full.extend_from_slice(args);
-    match Command::new("systemctl").args(&full).output() {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            eprintln!(
-                "sudo-pop: systemctl {} failed: {}",
-                args.join(" "),
-                stderr.trim()
-            );
-            false
-        }
-        Err(e) => {
-            eprintln!("sudo-pop: cannot run systemctl: {e}");
-            false
-        }
+fn systemctl(args: &[&str]) -> io::Result<()> {
+    let command = args.join(" ");
+    let out = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot run systemctl {command}: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detail = stderr.trim();
+    Err(io::Error::other(if detail.is_empty() {
+        format!("systemctl {command} failed ({})", out.status)
+    } else {
+        format!("systemctl {command} failed ({}): {detail}", out.status)
+    }))
+}
+
+fn systemctl_best_effort(args: &[&str]) {
+    if let Err(error) = systemctl(args) {
+        eprintln!("sudo-pop: {error}");
     }
 }
 
@@ -562,6 +615,134 @@ fn reload_hyprland() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_config_loader_preserves_other_shell_setup_across_reinstall() {
+        let home = std::env::temp_dir().join(format!("sudo-pop-xdg-loader-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let mut layout = Layout {
+            config: home.join("config with 'quote"),
+            home: home.clone(),
+        };
+        let rc = home.join(".bashrc");
+        let other = "# minsoft1115-bash:begin\nexport KEEP_OTHER=1\n# minsoft1115-bash:end\n";
+        fs::write(&rc, other).unwrap();
+        for config in ["config with 'quote", "new config"] {
+            layout.config = home.join(config);
+            write_snippet(&layout.shell_snippet(), "export READ_SUDO_POP=1").unwrap();
+            install_loader(&layout).unwrap();
+            let installed = fs::read_to_string(&rc).unwrap();
+            assert!(installed.starts_with(other));
+            assert_eq!(installed.matches(CUSTOM_LOADER_BEGIN).count(), 1);
+            let status = Command::new("/bin/bash")
+                .env_clear()
+                .args([
+                    "-c",
+                    r#". "$1" && [[ $KEEP_OTHER == 1 && $READ_SUDO_POP == 1 ]]"#,
+                    "test",
+                ])
+                .arg(&rc)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            install_loader(&layout).unwrap();
+            assert_eq!(fs::read_to_string(&rc).unwrap(), installed);
+            // A stale reference to the previous snippet cannot pass the next iteration.
+            fs::remove_file(layout.shell_snippet()).unwrap();
+        }
+        uninstall_shell(&layout).unwrap();
+        assert_eq!(fs::read_to_string(&rc).unwrap(), other);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn quotes_the_systemd_executable_path() {
+        let path = Path::new("/tmp/custom prefix %n ${HOME}/sudo-pop");
+        let unit = unit_body(path).unwrap();
+        assert!(
+            unit.lines()
+                .any(|line| line
+                    == r#"ExecStart=":/tmp/custom prefix %%n ${HOME}/sudo-pop" --agent"#)
+        );
+        assert!(unit_body(Path::new("/tmp/unsupported\\prefix/sudo-pop")).is_err());
+        assert!(unit_body(Path::new("/tmp/unsupported\nprefix/sudo-pop")).is_err());
+    }
+
+    #[test]
+    fn start_agent_probe() {
+        let Ok(scenario) = std::env::var("SUDO_POP_TEST_START_AGENT") else {
+            return;
+        };
+        let other = (scenario == "competitor").then_some(Seat::Omarchy);
+        if let Err(error) = start_agent(other) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+
+    #[test]
+    fn installation_only_restarts_existing_agents_and_reports_systemctl_failures() {
+        let dir =
+            std::env::temp_dir().join(format!("sudo-pop-init-service-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let systemctl = dir.join("systemctl");
+        let log = dir.join("systemctl.log");
+        fs::write(
+            &systemctl,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$SUDO_POP_TEST_SYSTEMCTL_LOG"
+case "$*" in
+    '--user is-active --quiet graphical-session.target') exit 0;;
+    '--user is-active --quiet sudo-pop-agent.service')
+        [ "$SUDO_POP_TEST_START_AGENT" = restart-failure ]; exit $?;;
+    '--user enable --now sudo-pop-agent.service')
+        [ "$SUDO_POP_TEST_START_AGENT" != start-failure ] && exit 0;;
+    '--user restart sudo-pop-agent.service');;
+    *) exit 99;;
+esac
+printf 'failed test operation\n' >&2
+exit 4
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (scenario, code, expected_error, expected_restart) in [
+            ("fresh", 0, "", false),
+            ("start-failure", 1, "systemctl enable --now", false),
+            ("restart-failure", 1, "systemctl restart", true),
+            ("competitor", 0, "", false),
+        ] {
+            fs::write(&log, "").unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "init::tests::start_agent_probe", "--nocapture"])
+                .env("PATH", &dir)
+                .env("SUDO_POP_TEST_START_AGENT", scenario)
+                .env("SUDO_POP_TEST_SYSTEMCTL_LOG", &log)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{scenario}: {output:?}");
+            let events = fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                events.contains("--user restart"),
+                expected_restart,
+                "{scenario}: {events}"
+            );
+            if scenario == "competitor" {
+                assert!(events.is_empty(), "{events}");
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert!(stdout.contains("Omarchy (omarchy.polkit) currently handles"));
+            } else {
+                assert!(events.contains("--user enable --now"), "{events}");
+            }
+            if code != 0 {
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(stderr.contains(expected_error), "{stderr}");
+                assert!(stderr.contains("failed test operation"), "{stderr}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn shell_install_migrates_alias_and_children_preserve_routing_preference() {

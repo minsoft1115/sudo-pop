@@ -9,76 +9,207 @@
 //! handed to a child (`--agent-prompt`) and the only thing that comes back is
 //! an exit code plus ownership of helper sockets for background cleanup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_process::{Command, Stdio};
 use std::io::Write;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use zbus::interface;
-use zbus::zvariant::OwnedValue;
+use zbus::wire::OwnedVariant;
 
 use crate::prompt;
 
 /// An identity polkit will accept, as it comes off the wire.
-pub type Identity = (String, HashMap<String, OwnedValue>);
+pub type Identity = (String, HashMap<String, OwnedVariant>);
 
 pub struct Agent {
-    /// Unique bus name polkitd owns. Anything else calling us is not polkit,
-    /// and is refused before a window can be drawn.
-    pub polkitd: Mutex<String>,
+    state: Mutex<AgentState>,
     /// Quit after one handled request (spike runs).
     pub once: bool,
     /// One request at a time. A second one waits here rather than putting a
     /// second window on screen.
-    pub turn: async_lock::Mutex<()>,
+    turn: async_lock::Mutex<()>,
     cleanup: crate::cleanup::Gate,
-    /// Cookie -> pidfd of the child asking about it, so a cancel can signal the
-    /// exact process. A pidfd, not a bare pid: once the child exits the pid can
-    /// be recycled, and a stale kill would land on a stranger.
-    pub running: Arc<Mutex<HashMap<String, i32>>>,
-    /// Cookies cancelled before their turn came up. The queued request checks
-    /// this after taking the lock and ends without drawing a window.
-    pub cancelled: Mutex<HashSet<String>>,
+}
+
+type RequestKey = (String, String);
+
+struct AgentState {
+    polkitd: Option<String>,
+    // Key by sender as well as cookie so a new polkitd can reuse a cookie.
+    requests: HashMap<RequestKey, RequestState>,
+}
+
+enum RequestState {
+    EarlyCancel(Instant),
+    Queued,
+    Cancelled,
+    Running {
+        pidfd: Arc<OwnedFd>,
+        cancelling: bool,
+    },
+}
+
+impl RequestState {
+    fn cancel(&mut self) {
+        match self {
+            Self::Queued => *self = Self::Cancelled,
+            Self::Running { pidfd, cancelling } if !*cancelling => {
+                pidfd_signal(pidfd, libc::SIGTERM);
+                // A delayed kill only applies while this request owns its
+                // pidfd, even if another request reuses the cookie.
+                let target = Arc::downgrade(pidfd);
+                *cancelling = true;
+                std::thread::spawn(move || {
+                    std::thread::sleep(CANCEL_GRACE);
+                    if let Some(pidfd) = target.upgrade() {
+                        pidfd_signal(&pidfd, libc::SIGKILL);
+                    }
+                });
+            }
+            Self::EarlyCancel(_) | Self::Cancelled | Self::Running { .. } => {}
+        }
+    }
+}
+
+struct Request<'a> {
+    agent: &'a Agent,
+    key: RequestKey,
+}
+
+impl Request<'_> {
+    fn queued(&self) -> bool {
+        self.agent
+            .state
+            .lock()
+            .is_ok_and(|state| matches!(state.requests.get(&self.key), Some(RequestState::Queued)))
+    }
+
+    fn register(&self, pidfd: OwnedFd) -> bool {
+        let Ok(mut state) = self.agent.state.lock() else {
+            return false;
+        };
+        if let Some(entry @ RequestState::Queued) = state.requests.get_mut(&self.key) {
+            *entry = RequestState::Running {
+                pidfd: Arc::new(pidfd),
+                cancelling: false,
+            };
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.agent.state.lock() {
+            state.requests.remove(&self.key);
+        }
+    }
+}
+
+impl AgentState {
+    fn authenticate<'a>(&self, sender: Option<&'a str>) -> zbus::fdo::Result<&'a str> {
+        if let Some(sender) = sender
+            && Some(sender) == self.polkitd.as_deref()
+        {
+            Ok(sender)
+        } else {
+            Err(zbus::fdo::Error::AccessDenied("not polkit".into()))
+        }
+    }
 }
 
 impl Agent {
     pub fn new(polkitd: String, once: bool) -> Self {
         Self {
-            polkitd: Mutex::new(polkitd),
+            state: Mutex::new(AgentState {
+                polkitd: Some(polkitd),
+                requests: HashMap::new(),
+            }),
             once,
             turn: async_lock::Mutex::new(()),
             cleanup: Arc::new(Mutex::new(false)),
-            running: Arc::new(Mutex::new(HashMap::new())),
-            cancelled: Mutex::new(HashSet::new()),
         }
     }
 
-    fn is_polkitd(&self, sender: Option<&str>) -> bool {
-        let expected = self.polkitd.lock().ok();
-        matches!((sender, expected), (Some(s), Some(e)) if s == e.as_str())
-    }
-
-    /// Remember a cookie cancelled before its request started, so the queued
-    /// begin_authentication can end without drawing. Bounded so a stream of
-    /// cancels for cookies that never begin cannot grow it without limit.
-    fn remember_cancelled(&self, cookie: String) {
-        if let Ok(mut set) = self.cancelled.lock() {
-            if set.len() > 256 {
-                set.clear();
+    /// Retire old requests when polkitd disconnects or changes its owner.
+    pub fn update_polkitd(&self, previous: Option<&str>, owner: Option<&str>) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        // Signals queued before the initial owner lookup can describe an
+        // earlier registration. Only apply a transition from the known owner.
+        if state.polkitd.as_deref() != previous || previous == owner {
+            return false;
+        }
+        state.requests.retain(|_, request| {
+            if matches!(request, RequestState::EarlyCancel(_)) {
+                return false;
             }
-            set.insert(cookie);
-        }
+            request.cancel();
+            true
+        });
+        state.polkitd = owner.map(str::to_owned);
+        true
     }
 
-    /// Consume a pending cancel for `cookie`, returning whether there was one.
-    fn take_cancelled(&self, cookie: &str) -> bool {
-        self.cancelled
+    fn track_request(&self, sender: Option<&str>, cookie: &str) -> zbus::fdo::Result<Request<'_>> {
+        let mut state = self
+            .state
             .lock()
-            .map(|mut set| set.remove(cookie))
-            .unwrap_or(false)
+            .map_err(|_| zbus::fdo::Error::Failed("agent state unavailable".into()))?;
+        let sender = state.authenticate(sender)?;
+        let key = (sender.to_owned(), cookie.to_owned());
+        use std::collections::hash_map::Entry;
+        match state.requests.entry(key.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(RequestState::Queued);
+            }
+            Entry::Occupied(mut entry) if matches!(entry.get(), RequestState::EarlyCancel(_)) => {
+                entry.insert(RequestState::Cancelled);
+            }
+            Entry::Occupied(_) => {
+                return Err(zbus::fdo::Error::Failed("duplicate cookie".into()));
+            }
+        }
+        Ok(Request { agent: self, key })
+    }
+
+    fn cancel_request(&self, sender: Option<&str>, cookie: String) -> zbus::fdo::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed("agent state unavailable".into()))?;
+        let sender = state.authenticate(sender)?;
+        let key = (sender.to_owned(), cookie);
+        if let Some(request) = state.requests.get_mut(&key) {
+            request.cancel();
+        } else {
+            // Dispatch can run a cancel before its begin is polled. Bound
+            // these unmatched cancels without evicting active requests.
+            let unmatched = state.requests.iter().filter_map(|(key, request)| {
+                if let RequestState::EarlyCancel(recorded) = request {
+                    Some((key, recorded))
+                } else {
+                    None
+                }
+            });
+            if unmatched.clone().count() >= 256
+                && let Some((oldest, _)) = unmatched.min_by_key(|(_, recorded)| *recorded)
+            {
+                let oldest = oldest.clone();
+                state.requests.remove(&oldest);
+            }
+            state
+                .requests
+                .insert(key, RequestState::EarlyCancel(Instant::now()));
+        }
+        Ok(())
     }
 }
 
@@ -198,13 +329,13 @@ fn is_ok_exit(code: i32) -> bool {
 
 /// Send a signal through a pidfd. Immune to pid reuse: after the child exits
 /// this fails with ESRCH rather than reaching a recycled pid.
-fn pidfd_signal(pidfd: i32, sig: i32) {
+fn pidfd_signal(pidfd: &OwnedFd, sig: i32) {
     // SAFETY: a plain syscall with integer arguments; a null siginfo and no
-    // flags. The fd is owned by us and valid while held in `running`.
+    // flags. The borrowed pidfd remains open for the syscall.
     unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
-            pidfd as libc::c_long,
+            pidfd.as_raw_fd() as libc::c_long,
             sig as libc::c_long,
             0 as libc::c_long,
             0 as libc::c_long,
@@ -225,7 +356,7 @@ impl Agent {
         cookie: String,
         identities: Vec<Identity>,
     ) -> zbus::fdo::Result<()> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         if tracing() {
             println!("\n== BeginAuthentication ==  {}", crate::stamp());
             println!("  action_id  : {action_id}");
@@ -234,14 +365,10 @@ impl Agent {
             println!("  details    : {details:?}");
         }
 
-        // Only polkit may ask us to prompt. Without this any process on the bus
-        // can put an attacker-worded dialog on screen, learn whether the
-        // password was right, and burn the shared faillock budget.
-        let sender = header.sender().map(|s| s.as_str().to_owned());
-        if !self.is_polkitd(sender.as_deref()) {
-            eprintln!("sudo-pop: REJECTED begin from {sender:?}: not polkitd");
-            return Err(zbus::fdo::Error::AccessDenied("not polkit".into()));
-        }
+        let sender = header.sender().map(|s| s.as_str());
+        let request = self.track_request(sender, &cookie).inspect_err(|error| {
+            eprintln!("sudo-pop: rejected begin from {sender:?}: {error}");
+        })?;
 
         let Some((uid, name)) = crate::choose_identity(&identities) else {
             return Err(zbus::fdo::Error::Failed("no usable identity".into()));
@@ -259,7 +386,7 @@ impl Agent {
 
         // A cancel may have arrived while this waited its turn. If so, end it
         // now rather than opening a window for a request polkitd has dropped.
-        if self.take_cancelled(&cookie) {
+        if !request.queued() {
             if tracing() {
                 println!("  cancelled before it started");
             }
@@ -282,11 +409,8 @@ impl Agent {
             return Ok(());
         }
         let code = self
-            .ask(&name, &cookie, subject_pid, &message, &action_id, left)
+            .ask(&request, &name, subject_pid, &message, &action_id, left)
             .await;
-
-        // Drop any late cancel marker so the set cannot grow without bound.
-        let _ = self.take_cancelled(&cookie);
 
         if tracing() {
             println!(
@@ -311,59 +435,25 @@ impl Agent {
 
     /// polkit gives up on a request -- the caller stopped waiting, or the
     /// action was withdrawn. Close the window that belongs to that cookie.
-    async fn cancel_authentication(&self, cookie: String) {
-        if tracing() {
-            println!("== CancelAuthentication ==  {}", crate::stamp());
-        }
-        // Signal under the lock so `ask` cannot close the pidfd underneath us.
-        let mut signalled = false;
-        if let Ok(map) = self.running.lock()
-            && let Some(&pidfd) = map.get(&cookie)
-        {
-            pidfd_signal(pidfd, libc::SIGTERM);
-            signalled = true;
-        }
-        if signalled {
-            if tracing() {
-                println!("  closed the prompt for that cookie");
-            }
-            self.escalate_later(cookie);
-            return;
-        }
-        // Not started yet (still queued) or already gone. Remember it so the
-        // queued begin_authentication ends without a window when its turn comes.
-        self.remember_cancelled(cookie);
-        if tracing() {
-            println!("  nothing running yet; marked cancelled");
-        }
+    async fn cancel_authentication(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        cookie: String,
+    ) -> zbus::fdo::Result<()> {
+        let sender = header.sender().map(|s| s.as_str());
+        self.cancel_request(sender, cookie).inspect_err(|error| {
+            eprintln!("sudo-pop: rejected cancel from {sender:?}: {error}");
+        })
     }
 }
 
 impl Agent {
-    /// SIGKILL the child for `cookie` if it is still registered after the
-    /// grace period. Looked up by cookie under the lock, never by the fd
-    /// value: `ask` removes the entry before closing the fd, so a hit here is
-    /// this request's own live pidfd and nothing else.
-    fn escalate_later(&self, cookie: String) {
-        let running = Arc::clone(&self.running);
-        std::thread::spawn(move || {
-            std::thread::sleep(CANCEL_GRACE);
-            if let Ok(map) = running.lock()
-                && let Some(&pidfd) = map.get(&cookie)
-            {
-                pidfd_signal(pidfd, libc::SIGKILL);
-                if tracing() {
-                    println!("  prompt ignored SIGTERM; killed");
-                }
-            }
-        });
-    }
-
     /// Run one request in a child and wait for its exit code.
+    #[allow(clippy::too_many_arguments)]
     async fn ask(
         &self,
+        request: &Request<'_>,
         username: &str,
-        cookie: &str,
         subject_pid: u32,
         message: &str,
         action_id: &str,
@@ -378,6 +468,7 @@ impl Agent {
         };
         let child = Command::new(exe)
             .arg("--agent-prompt")
+            .kill_on_drop(true)
             .env("SUDO_POP_USER", username)
             .env("SUDO_POP_SUBJECT_PID", subject_pid.to_string())
             .env("SUDO_POP_MESSAGE", message)
@@ -394,60 +485,41 @@ impl Agent {
             }
         };
 
-        // A pidfd for the child, so a cancel signals this exact process even
-        // after its pid could be recycled. If it cannot be opened the cancel
-        // path falls back to the window's 30s backstop rather than a stale
-        // kill -- except during a fingerprint wait, which has no backstop
-        // before PAM asks; there only the caller's own cancel ends it.
+        // The prompt waits on its private socket until the agent has a
+        // cancellation handle and can pass it the cookie.
         let pid = child.id();
-        // SAFETY: plain syscall; the child is alive here, freshly spawned.
+        // SAFETY: the unreaped child reserves this PID until we wait for it.
         let pidfd =
             unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) }
                 as i32;
-        if pidfd >= 0 {
-            if let Ok(mut map) = self.running.lock() {
-                map.insert(cookie.to_owned(), pidfd);
-            }
-            // A cancel that landed between begin_authentication's check and
-            // this registration found nothing to signal and left a marker
-            // instead. Consume it now, or the child would run to its backstop
-            // for a request polkitd has already dropped.
-            if self.take_cancelled(cookie) {
-                if tracing() {
-                    println!("  cancelled while starting; closing it");
-                }
-                pidfd_signal(pidfd, libc::SIGTERM);
-                self.escalate_later(cookie.to_owned());
-            }
-        } else {
-            eprintln!("sudo-pop: cannot open pidfd for the prompt child");
+        if pidfd < 0 {
+            eprintln!(
+                "sudo-pop: cannot open pidfd for the prompt child: {}",
+                std::io::Error::last_os_error()
+            );
+            return prompt::EXIT_FAILED;
+        }
+        // SAFETY: pidfd_open returned an owned file descriptor.
+        if !request.register(unsafe { OwnedFd::from_raw_fd(pidfd) }) {
+            return prompt::EXIT_CANCELLED;
         }
 
         // This private socket carries the cookie and helper fd transfers,
         // never passwords. Start tracking before the prompt can send PAM data.
+        let cookie = &request.key.1;
         if writeln!(control, "{cookie}").is_err() {
-            let _ = child.kill();
+            return prompt::EXIT_FAILED;
         }
         let cleanup = Arc::clone(&self.cleanup);
         std::thread::spawn(move || crate::cleanup::serve(control, cleanup));
 
-        let code = match child.status().await {
+        match child.status().await {
             Ok(status) => status.code().unwrap_or(prompt::EXIT_CANCELLED),
             Err(e) => {
                 eprintln!("sudo-pop: prompt did not finish: {e}");
                 prompt::EXIT_FAILED
             }
-        };
-
-        // Remove and close under the lock: a concurrent cancel either
-        // signalled before this, or finds nothing -- never an fd we are closing.
-        if let Ok(mut map) = self.running.lock()
-            && let Some(fd) = map.remove(cookie)
-        {
-            // SAFETY: our own pidfd, opened above and not closed elsewhere.
-            unsafe { libc::close(fd) };
         }
-        code
     }
 }
 
@@ -456,14 +528,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_polkitd_owner_passes_the_sender_check() {
+    fn only_the_polkitd_owner_can_begin_or_cancel() {
         let agent = Agent::new(":1.12".to_owned(), false);
-        assert!(agent.is_polkitd(Some(":1.12")));
-        assert!(
-            !agent.is_polkitd(Some(":1.99")),
-            "a different name is not polkit"
-        );
-        assert!(!agent.is_polkitd(None), "no sender is not polkit");
+        let request = agent.track_request(Some(":1.12"), "active").unwrap();
+        for sender in [Some(":1.99"), None] {
+            assert!(matches!(
+                agent.track_request(sender, "other"),
+                Err(zbus::fdo::Error::AccessDenied(_))
+            ));
+            assert!(matches!(
+                agent.cancel_request(sender, "active".to_owned()),
+                Err(zbus::fdo::Error::AccessDenied(_))
+            ));
+        }
+        assert!(request.queued());
+        assert_eq!(agent.state.lock().unwrap().requests.len(), 1);
+    }
+
+    #[test]
+    fn the_dbus_cancel_method_checks_the_header_sender() {
+        let agent = Agent::new(":1.12".to_owned(), false);
+        let request = agent.track_request(Some(":1.12"), "cookie").unwrap();
+
+        for sender in [":1.99", ":1.12"] {
+            let message = zbus::Message::method_call("/test", "CancelAuthentication")
+                .sender(sender)
+                .build(&"cookie")
+                .unwrap();
+            let result = futures_lite::future::block_on(
+                agent.cancel_authentication(message.header(), "cookie".to_owned()),
+            );
+            if sender == ":1.12" {
+                assert!(result.is_ok());
+                assert!(!request.queued());
+            } else {
+                assert!(matches!(result, Err(zbus::fdo::Error::AccessDenied(_))));
+                assert!(request.queued());
+            }
+        }
     }
 
     #[test]
@@ -478,31 +580,109 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_before_start_is_remembered_then_consumed_once() {
+    fn a_cancel_before_begin_is_consumed_by_one_request() {
         let agent = Agent::new(":1.12".to_owned(), false);
-        agent.remember_cancelled("c1".to_owned());
-        assert!(
-            agent.take_cancelled("c1"),
-            "the queued request sees the cancel"
-        );
-        assert!(
-            !agent.take_cancelled("c1"),
-            "and it is consumed, not sticky"
-        );
-        assert!(
-            !agent.take_cancelled("never"),
-            "an unknown cookie was not cancelled"
-        );
+        let sender = Some(":1.12");
+        agent.cancel_request(sender, "cookie".to_owned()).unwrap();
+
+        let request = agent.track_request(sender, "cookie").unwrap();
+        assert!(!request.queued());
+        drop(request);
+
+        assert!(agent.track_request(sender, "cookie").unwrap().queued());
     }
 
     #[test]
-    fn the_cancelled_set_stays_bounded() {
+    fn a_cancel_after_queue_check_prevents_child_registration() {
         let agent = Agent::new(":1.12".to_owned(), false);
+        let sender = Some(":1.12");
+        let request = agent.track_request(sender, "cookie").unwrap();
+        assert!(request.queued());
+        agent.cancel_request(sender, "cookie".to_owned()).unwrap();
+        let (placeholder, _peer) = UnixStream::pair().unwrap();
+        assert!(!request.register(placeholder.into()));
+        drop(request);
+        assert!(agent.state.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn a_cancel_after_registration_signals_the_child() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let agent = Agent::new(":1.12".to_owned(), false);
+        let sender = Some(":1.12");
+        let request = agent.track_request(sender, "cookie").unwrap();
+        let mut sleeper = Sleeper::with(None);
+        // SAFETY: the test owns and has not reaped the child.
+        let raw = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_open,
+                sleeper.pid() as libc::c_long,
+                0 as libc::c_long,
+            )
+        } as i32;
+        assert!(
+            raw >= 0,
+            "pidfd_open failed: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: pidfd_open returned an owned file descriptor.
+        assert!(request.register(unsafe { OwnedFd::from_raw_fd(raw) }));
+        agent.cancel_request(sender, "cookie".to_owned()).unwrap();
+
+        let deadline = Instant::now() + CANCEL_GRACE;
+        let status = loop {
+            if let Some(status) = sleeper.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "child did not receive SIGTERM");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        drop(request);
+        assert!(agent.state.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn unmatched_cancels_are_bounded_without_evicting_active_cancels() {
+        let agent = Agent::new(":1.12".to_owned(), false);
+        let sender = Some(":1.12");
+        let request = agent.track_request(sender, "active").unwrap();
+        agent.cancel_request(sender, "active".to_owned()).unwrap();
+
         for i in 0..300 {
-            agent.remember_cancelled(format!("c{i}"));
+            agent.cancel_request(sender, format!("cookie{i}")).unwrap();
         }
-        let len = agent.cancelled.lock().unwrap().len();
-        assert!(len <= 257, "the set must not grow without bound, was {len}");
+
+        assert!(!request.queued());
+        assert_eq!(agent.state.lock().unwrap().requests.len(), 257);
+        assert!(!agent.track_request(sender, "cookie299").unwrap().queued());
+    }
+
+    #[test]
+    fn replacing_polkitd_retires_old_requests_and_their_cancel_markers() {
+        let agent = Agent::new(":1.12".to_owned(), false);
+        let old_sender = Some(":1.12");
+        let old = agent.track_request(old_sender, "cookie").unwrap();
+        agent
+            .cancel_request(old_sender, "early".to_owned())
+            .unwrap();
+        assert!(!agent.update_polkitd(Some(":1.11"), None));
+        assert!(old.queued());
+        assert!(agent.update_polkitd(old_sender, None));
+        assert!(!old.queued());
+        assert!(
+            agent
+                .cancel_request(old_sender, "cookie".to_owned())
+                .is_err()
+        );
+
+        let new_sender = Some(":1.13");
+        assert!(agent.update_polkitd(None, new_sender));
+        let new = agent.track_request(new_sender, "cookie").unwrap();
+        assert!(agent.track_request(new_sender, "early").unwrap().queued());
+        drop(old);
+        assert!(new.queued());
     }
 
     #[test]
