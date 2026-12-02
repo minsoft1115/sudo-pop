@@ -2,18 +2,18 @@
 
 **English** · [한국어](README.ko.md) · Release candidate [v0.3.0-rc.1](https://github.com/minsoft1115/sudo-pop/tree/v0.3.0-rc.1)
 
-sudo-pop is an independent project for Omarchy. Its authentication window shows which terminal command or desktop action is requesting privileges. It supports fingerprints through the system’s PAM configuration and limits how long a password stays in memory.
+sudo-pop is an independent project for Omarchy that makes `run0` the default for everyday `sudo` commands. When you type `sudo pacman -Syu`, the wrapper calls `run0` as your user. Once polkit authorizes the request, systemd starts `pacman` in a separate service. This keeps the setuid-root sudo executable out of that command’s privilege elevation path. [How run0 works](https://www.freedesktop.org/software/systemd/man/262/run0.html)
 
 <p align="center">
   <img src="screenshots/sudo-pop.png" width="440"
        alt="sudo-pop showing pacman -Syu above the password field, the time remaining, and the attempts left before lockout">
 </p>
 
-Click the command to see the requesting process’s arguments and polkit’s description of the action.
+With sudo-pop as your active polkit agent, the same window handles terminal commands and desktop requests such as mounting a disk. Click the command to inspect its arguments before authenticating with a fingerprint or password, depending on your PAM setup. If you enter a password, a short-lived prompt process wipes its input buffer after use.
 
 ## Install and choose your authentication window
 
-**Installing changes how your shell runs `sudo`.** The wrapper sends ordinary commands such as `sudo pacman -Syu` through `run0`, so polkit decides whether to authorize them. System sudo remains available at `/usr/bin/sudo`.
+The installer adds a `sudo` wrapper to your shell’s PATH. System sudo remains available at `/usr/bin/sudo` for commands that need sudoers policy or sudo-specific options.
 
 The installer builds from source and runs as your regular user. You’ll need Omarchy 4.0+, Hyprland 0.56+ with Lua configuration, systemd 256+, Rust, and a C linker.
 

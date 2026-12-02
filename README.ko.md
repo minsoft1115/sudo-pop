@@ -2,18 +2,18 @@
 
 [English](README.md) · **한국어** · 릴리스 후보 [v0.3.0-rc.1](https://github.com/minsoft1115/sudo-pop/tree/v0.3.0-rc.1)
 
-sudo-pop은 Omarchy 환경을 위한 독립 프로젝트다. 인증창에서 어떤 터미널 명령이나 데스크톱 작업이 권한을 요청하는지 확인할 수 있다. 시스템의 PAM 설정을 통해 지문 인증을 지원하고, 입력한 비밀번호가 메모리에 남는 시간을 줄인다.
+sudo-pop은 Omarchy에서 평소처럼 `sudo`를 입력하면서 일반 관리자 명령을 기본적으로 `run0`로 실행할 수 있게 해 주는 독립 프로젝트다. 예를 들어 `sudo pacman -Syu`를 입력하면 래퍼가 현재 사용자 권한으로 `run0`를 호출한다. polkit이 요청을 허용하면 systemd가 별도 서비스에서 `pacman`을 시작한다. 이 과정에서 setuid-root 권한이 설정된 시스템 sudo 실행 파일을 거치지 않는다. [run0의 동작 방식](https://www.freedesktop.org/software/systemd/man/262/run0.html)
 
 <p align="center">
   <img src="screenshots/sudo-pop.png" width="440"
        alt="비밀번호 입력칸 위에 pacman -Syu가 보이고, 남은 시간과 잠금까지 남은 시도 횟수가 표시된 sudo-pop 창">
 </p>
 
-명령을 클릭하면 요청 프로세스의 인자와 polkit의 작업 설명을 볼 수 있다.
+sudo-pop을 polkit 에이전트로 선택하면 터미널 명령과 디스크 마운트 같은 데스크톱 요청을 같은 창에서 확인할 수 있다. 명령을 클릭해 인자를 살펴보고, 시스템 PAM 설정에 따라 지문이나 비밀번호로 인증한다. 비밀번호를 입력하면 수명이 짧은 인증창 프로세스가 사용 후 입력 버퍼를 덮어쓴다.
 
 ## 설치와 인증창 선택
 
-**설치하면 셸에서 `sudo`를 실행하는 방식이 달라진다.** 래퍼는 `sudo pacman -Syu` 같은 일반 명령을 `run0`로 보내며, 권한 부여는 polkit이 판단한다. 시스템 sudo는 `/usr/bin/sudo`로 직접 사용할 수 있다.
+설치하면 셸의 PATH에 `sudo` 래퍼가 추가된다. sudoers 정책이나 sudo 전용 옵션이 필요한 명령은 `/usr/bin/sudo`로 직접 실행할 수 있다.
 
 설치 스크립트는 일반 사용자로 실행하며 소스에서 빌드한다. Omarchy 4.0 이상, Lua 설정을 사용하는 Hyprland 0.56 이상, systemd 256 이상, Rust와 C 링커가 필요하다.
 
