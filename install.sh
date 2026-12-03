@@ -168,9 +168,7 @@ on Omarchy that is:
 
   omarchy plugin enable omarchy.polkit
 
-Open a new shell to refresh PATH, or clear its command cache:
-
-  hash -r
+Open a new shell to refresh PATH and reload your shell functions.
 DONE
 }
 
@@ -286,7 +284,7 @@ ${B}Done.${N} Open a new shell, or: source ~/.bashrc
 
   sudo pacman -Syu     uses run0 with the session's active polkit agent
   child scripts       inherit the same sudo wrapper through PATH
-  sudo-pop-compat omarchy update    uses system sudo throughout the update's wrapped sudo calls
+  omarchy update      uses system sudo for the update in Bash with the installed snippet
   /usr/bin/sudo ...    always the real sudo, bypassing the PATH wrapper
 
 To remove it:

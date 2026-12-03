@@ -22,3 +22,17 @@ done
 export PATH="$__sudo_pop_path"
 unset __sudo_pop_bin __sudo_pop_path __sudo_pop_rest __sudo_pop_part
 hash -r 2>/dev/null || true
+
+# Bash reads each top-level command separately. Leave a user's alias in place
+# before Bash parses the function definition (aliases expand in that position).
+[ -n "${BASH_VERSION:-}" ] || return 0
+if alias omarchy >/dev/null 2>&1 || declare -F omarchy >/dev/null; then
+  return 0
+fi
+
+omarchy() {
+  case "${1-}" in
+    update|up) SUDO_POP_MODE=compat SUDO_POP_RUN0=0 command omarchy "$@" ;;
+    *) command omarchy "$@" ;;
+  esac
+}

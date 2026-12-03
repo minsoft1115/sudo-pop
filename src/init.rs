@@ -807,6 +807,78 @@ exit 4
     }
 
     #[test]
+    fn bash_loader_scopes_system_sudo_to_omarchy_updates() {
+        let home =
+            std::env::temp_dir().join(format!("sudo-pop-omarchy-update-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let layout = Layout {
+            config: home.join(".config"),
+            home: home.clone(),
+        };
+        fs::write(home.join(".bashrc"), "").unwrap();
+        let omarchy = home.join("omarchy");
+        fs::write(
+            &omarchy,
+            r#"#!/bin/sh
+printf '%s\n' "$SUDO_POP_MODE/$SUDO_POP_RUN0"
+printf '<%s>\n' "$@"
+exit 23
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&omarchy, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..2 {
+            install_shell(&layout, &home.join("sudo-pop")).unwrap();
+            install_loader(&layout).unwrap();
+        }
+        let check = |script: &str| {
+            let output = Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-euc", script])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", &home)
+                .env("SUDO_POP_MODE", "run0")
+                .env("SUDO_POP_RUN0", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        check(
+            r#"
+            . "$HOME/.bashrc"
+            . "$HOME/.bashrc"
+            for subcommand in up update; do
+                result=$(omarchy "$subcommand" -y 'two words' '' '*') && exit 1
+                [[ $? == 23 && $result == "compat/0"$'\n'"<$subcommand>"$'\n<-y>\n<two words>\n<>\n<*>' ]]
+            done
+            result=$(omarchy version) && exit 1
+            [[ $? == 23 && $result == $'run0/1\n<version>' ]]
+            omarchy update -y >/dev/null && exit 1
+            [[ $? == 23 ]]
+            [[ $SUDO_POP_MODE/$SUDO_POP_RUN0 == run0/1 ]]
+        "#,
+        );
+        check(
+            r#"
+            shopt -s expand_aliases
+            alias omarchy='echo existing'
+            . "$HOME/.bashrc"
+            [[ $(omarchy update) == 'existing update' ]]
+        "#,
+        );
+        check(
+            r#"
+            omarchy() { echo existing; }
+            . "$HOME/.bashrc"
+            [[ $(omarchy update) == existing ]]
+        "#,
+        );
+        uninstall_shell(&layout).unwrap();
+        check(r#". "$HOME/.bashrc"; [[ $(type -t omarchy) == file ]]"#);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn shell_snippet_keeps_an_unrelated_sudo_alias() {
         let output = Command::new("/bin/bash")
             .args([

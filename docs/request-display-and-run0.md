@@ -67,8 +67,13 @@ Omarchy 4.5.0-3의 지문 등록은 `sudo -n true`로 인증 기록을 확인하
 
 ```bash
 sudo-pop-compat omarchy setup security fingerprint
-sudo-pop-compat omarchy update
+omarchy update
 ```
+
+현재 체크아웃을 설치한 Bash에서는 `omarchy update`와 `omarchy up`을 실행하면
+업데이트 프로세스에만 위 호환 모드의 두 환경값을 전달한다. 인자는 그대로 전달하므로
+`omarchy update -y`도 같은 방식으로 동작한다. 기존 `omarchy` 별칭·함수가 있거나
+설치 스니펫을 읽지 않는 셸에서는 `sudo-pop-compat omarchy update`로 명시할 수 있다.
 
 `sudo-pop-compat COMMAND [ARG ...]`는 `SUDO_POP_MODE=compat SUDO_POP_RUN0=0 COMMAND [ARG ...]`와
 같이 현재 사용자와 터미널에서 작업을 시작한다. PATH로 찾은 sudo-pop 래퍼는 시스템 sudo를

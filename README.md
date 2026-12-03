@@ -37,7 +37,10 @@ Look for `active (running)`. You can skip the switch to keep Omarchy’s window.
 |---|---|---|
 | Run an ordinary privileged command | `sudo pacman -Syu` | The installed wrapper uses system `run0`. Polkit decides whether authentication is required. |
 | Use a sudo-specific option once | `/usr/bin/sudo -v` | System sudo applies its sudoers policy and authentication timestamp. |
-| Use system sudo for an entire workflow | `sudo-pop-compat omarchy update` or `sudo-pop-compat omarchy setup security fingerprint` | The workflow starts as your user. Its wrapped sudo calls use system sudo, including non-interactive checks. |
+| Update Omarchy from Bash | `omarchy update` or `omarchy up` | The update uses system sudo. Options such as `-y` work as usual. |
+| Use system sudo for another workflow | `sudo-pop-compat omarchy setup security fingerprint` | The workflow starts as your user. Its wrapped sudo calls use system sudo. |
+
+With the current checkout installed, type **`omarchy update`** as usual in Bash. Ordinary `sudo` commands and updates launched from the menu follow their usual paths. With `v0.3.0-rc.1`, another shell, or an existing `omarchy` alias or function, use `sudo-pop-compat omarchy update` to select the same policy explicitly.
 
 In a terminal without a graphical session, `sudo-pop-compat` lets system sudo prompt on the TTY. Use system sudo for options such as `-E` and `-n` or for scripts that rely on sudo’s authentication timestamp. [Execution policy](docs/request-display-and-run0.md)
 

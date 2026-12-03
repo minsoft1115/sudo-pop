@@ -37,7 +37,10 @@ systemctl --user status sudo-pop-agent.service
 |---|---|---|
 | 일반 명령을 관리자 권한으로 실행 | `sudo pacman -Syu` | 설치된 래퍼가 시스템 `run0`를 실행하고 polkit이 인증 필요 여부를 판단한다. |
 | sudo 전용 옵션을 한 번 사용 | `/usr/bin/sudo -v` | 시스템 sudo가 sudoers 정책과 인증 기록을 적용한다. |
-| 작업 전체에서 시스템 sudo 사용 | `sudo-pop-compat omarchy update` 또는 `sudo-pop-compat omarchy setup security fingerprint` | 작업은 현재 사용자로 시작한다. 하위 스크립트에서 래퍼를 통해 호출한 sudo는 비대화형 확인을 포함해 시스템 sudo로 전달된다. |
+| Bash에서 Omarchy 업데이트 | `omarchy update` 또는 `omarchy up` | 업데이트 동안 시스템 sudo를 사용한다. `-y` 등 기존 옵션도 그대로 쓸 수 있다. |
+| 다른 작업 전체에서 시스템 sudo 사용 | `sudo-pop-compat omarchy setup security fingerprint` | 작업은 현재 사용자로 시작하고, 하위 스크립트가 래퍼를 통해 부르는 sudo는 시스템 sudo로 전달된다. |
+
+현재 체크아웃을 설치한 Bash에서는 평소처럼 **`omarchy update`**를 입력하면 된다. 일반 `sudo`와 메뉴에서 시작한 업데이트의 실행 방식은 그대로다. 태그판 `v0.3.0-rc.1`, 다른 셸 또는 기존 `omarchy` 별칭·함수를 쓰는 환경에서는 `sudo-pop-compat omarchy update`로 명시할 수 있다.
 
 그래픽 세션이 없는 터미널에서도 `sudo-pop-compat`을 쓰면 시스템 sudo가 TTY에서 인증을 요청할 수 있다. `-E`, `-n` 같은 sudo 전용 옵션이나 sudo 인증 기록이 필요한 스크립트에는 시스템 sudo를 사용한다. [실행 정책](docs/request-display-and-run0.md)
 
